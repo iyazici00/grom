@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  agent-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+      - run: npm run agent:check
+
+  smoke:
+    name: smoke (${{ matrix.shard }}/2)
+    needs: agent-contract
+    strategy:
+      fail-fast: true
+      matrix:
+        shard: [1, 2]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    container:
+      image: node:24-trixie-slim@sha256:54f84b4cf8432b21aaffd5d3ce8d41e12cea0d10d33c09d2f3c9879d49d6b446
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - run: apt-get update && apt-get install -y --no-install-recommends git
+      - run: npm ci --no-audit --no-fund
+      - run: npm run build
+      - run: node --test --test-shard=${{ matrix.shard }}/2 dist/*.test.js dist/**/*.test.js scripts/*.test.mjs
+      - if: matrix.shard == 1
+        run: npm run lint
+      - if: matrix.shard == 1
+        run: npm run format:check
+      - if: matrix.shard == 1
+        run: npm audit --omit=dev --audit-level=high
+      - if: matrix.shard == 1
+        run: npm link && grom --help
+
+  security-container:
+    needs: agent-contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Build in the pinned runtime
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -e npm_config_cache=/tmp/npm-cache \
+            -v "$PWD:$PWD" -w "$PWD" \
+            node:24-trixie-slim@sha256:54f84b4cf8432b21aaffd5d3ce8d41e12cea0d10d33c09d2f3c9879d49d6b446 \
+            sh -lc 'npm ci --no-audit --no-fund && npm run build'
+      - name: Prove the analysis-container boundary
+        run: node scripts/security-container-acceptance.mjs

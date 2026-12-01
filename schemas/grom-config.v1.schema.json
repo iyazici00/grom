@@ -1,0 +1,441 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:grom:schema:config:v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version"],
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "engine": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "routing": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "mode": {
+              "enum": ["fixed", "weighted"]
+            },
+            "provider": {
+              "$ref": "#/$defs/engineProvider"
+            },
+            "weights": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "codex": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 100
+                },
+                "claude": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 100
+                }
+              }
+            },
+            "sticky": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "rebindWhenUnavailable": {
+                  "type": "boolean"
+                }
+              }
+            }
+          }
+        },
+        "fallback": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "provider": {
+              "$ref": "#/$defs/engineProvider"
+            },
+            "on": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "enum": ["rate_limited", "transient_capacity", "provider_unavailable"]
+              }
+            }
+          }
+        },
+        "providers": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "codex": {
+              "$ref": "#/$defs/engineProviderConfig"
+            },
+            "claude": {
+              "$ref": "#/$defs/engineClaudeProviderConfig"
+            }
+          }
+        }
+      }
+    },
+
+    "output": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "language": {
+          "enum": ["en", "ru", "auto"]
+        },
+        "visualStyle": {
+          "enum": ["plain", "restrained", "expressive"]
+        },
+        "acknowledgementReaction": {
+          "enum": ["eyes", "none"]
+        }
+      }
+    },
+    "review": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "sections": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "status": {
+              "type": "boolean"
+            },
+            "context": {
+              "type": "boolean"
+            },
+            "delta": {
+              "type": "boolean"
+            }
+          }
+        },
+        "conversation": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "includeIssueComments": {
+              "type": "boolean"
+            },
+            "includeReviewSummaries": {
+              "type": "boolean"
+            },
+            "includeReviewThreads": {
+              "type": "boolean"
+            },
+            "includeLinkedIssueComments": {
+              "type": "boolean"
+            }
+          }
+        },
+        "feedback": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "includePriorThreads": {
+              "type": "boolean"
+            }
+          }
+        },
+        "budgets": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "timeoutMs": {
+              "type": "integer",
+              "minimum": 60000,
+              "maximum": 1800000
+            },
+            "maxWeightedTokens": {
+              "type": "integer",
+              "minimum": 1000,
+              "maximum": 1000000
+            },
+            "maxOutputBytes": {
+              "type": "integer",
+              "minimum": 4096,
+              "maximum": 1048576
+            }
+          }
+        },
+        "passes": {
+          "description": "Independent model passes per accepted review run; their findings are merged mechanically.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4
+        },
+        "failureCheckConclusion": {
+          "enum": ["neutral", "failure", "action_required"]
+        },
+        "publicationMode": {
+          "description": "Review publication mode: shadow emits COMMENT only; enforce emits APPROVE or REQUEST_CHANGES.",
+          "enum": ["shadow", "enforce"]
+        }
+      }
+    },
+    "instructions": {
+      "description": "Authoritative exact-base policy documents.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "roots": {
+          "type": "array",
+          "uniqueItems": true,
+          "maxItems": 32,
+          "items": { "type": "string", "minLength": 1, "maxLength": 4096 }
+        }
+      }
+    },
+    "admission": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "debounceMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 300000
+        },
+        "reviewDebounceMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 300000
+        },
+        "triageDebounceMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 300000
+        },
+        "maxDebounceMs": {
+          "type": "integer",
+          "minimum": 1000,
+          "maximum": 600000
+        },
+        "manualSettleMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 30000
+        },
+        "reviewTitleEdits": {
+          "type": "boolean"
+        },
+        "maxConcurrentRuns": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10
+        },
+        "maxConcurrentRunsPerRepository": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10
+        },
+        "maxModelAttempts": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3
+        },
+        "maxRetryBackoffMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 300000
+        },
+        "filters": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "reason"],
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200
+              },
+              "titles": {
+                "$ref": "#/$defs/strings"
+              },
+              "headRefs": {
+                "$ref": "#/$defs/strings"
+              },
+              "labels": {
+                "$ref": "#/$defs/strings"
+              },
+              "authorTypes": {
+                "$ref": "#/$defs/strings"
+              },
+              "eventReasons": {
+                "$ref": "#/$defs/strings"
+              }
+            }
+          }
+        },
+        "commandActors": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9-]{1,39}\\[bot\\]#[1-9][0-9]{0,18}$"
+          }
+        }
+      }
+    },
+    "quota": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "unreadable": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "windowMs": {
+              "type": "integer",
+              "minimum": 60000,
+              "maximum": 7776000000
+            },
+            "maxInvocationsPerRepository": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            },
+            "maxInvocationsPerInstance": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            }
+          }
+        }
+      }
+    },
+    "triage": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "budgets": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "deep": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "timeoutMs": {
+                  "type": "integer",
+                  "minimum": 60000,
+                  "maximum": 1800000
+                },
+                "maxWeightedTokens": {
+                  "type": "integer",
+                  "minimum": 1000,
+                  "maximum": 1000000
+                },
+                "maxOutputBytes": {
+                  "type": "integer",
+                  "minimum": 4096,
+                  "maximum": 131072
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "engineProvider": {
+      "enum": ["codex", "claude"]
+    },
+    "engineWorkflowModels": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "triage": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "specification": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "review": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        }
+      }
+    },
+    "engineWorkflowEffort": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "triage": {
+          "enum": ["medium", "high", "xhigh"]
+        },
+        "specification": {
+          "enum": ["medium", "high", "xhigh"]
+        },
+        "review": {
+          "enum": ["medium", "high", "xhigh"]
+        }
+      }
+    },
+
+    "engineProviderConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "models": {
+          "$ref": "#/$defs/engineWorkflowModels"
+        },
+        "effort": {
+          "$ref": "#/$defs/engineWorkflowEffort"
+        }
+      }
+    },
+    "engineClaudeProviderConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "models": { "$ref": "#/$defs/engineWorkflowModels" },
+        "effort": { "$ref": "#/$defs/engineWorkflowEffort" },
+        "credential": { "enum": ["subscription", "gateway"] }
+      }
+    },
+
+    "strings": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 200
+      }
+    }
+  }
+}

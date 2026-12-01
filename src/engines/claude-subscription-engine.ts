@@ -1,0 +1,260 @@
+import { runAnalysisContainer } from "../analysis-container.js";
+import {
+  type RepositoryToolBroker,
+  type RepositoryToolBrokerOptions,
+  repositoryDynamicTools,
+} from "../repository-tool-broker.js";
+import {
+  type AgenticTurnDriver,
+  issueAnalysisInstructions,
+  issueSpecificationInstructions,
+  leadReviewInstructions,
+  runAgenticReview,
+} from "./agentic-review-runner.js";
+import {
+  type ClaudeCredentialMode,
+  ClaudeTurnDriver,
+  claudeProviderAccess,
+} from "./claude-agent-turn.js";
+import { type AnalysisContainerRunner, promptFor } from "./codex-subscription-engine.js";
+import {
+  billedInputTokens,
+  digestJson,
+  type EngineAdapter,
+  type EngineAdapterResult,
+  type EngineDescriptor,
+  EngineExecutionError,
+  type EngineRequest,
+  engineAdapterProtocolVersion,
+  issueSpecificationContractVersion,
+  issueSpecificationSchemaId,
+  reviewContractVersion,
+  reviewSchemaId,
+  triageContractVersion,
+  triageSchemaId,
+} from "./contract.js";
+import {
+  canonicalAgenticReviewTurnOutputSchema,
+  canonicalIssueAnalysisOutputSchema,
+  canonicalIssueSpecificationOutputSchema,
+} from "./review-schemas.js";
+
+interface ClaudeSubscriptionEngineOptions {
+  readonly image: string;
+  readonly computeImage?: string;
+  readonly claudeHomePath?: string;
+  readonly credential?: ClaudeCredentialMode;
+  readonly gatewayCaPath?: string;
+  readonly model: string;
+  readonly effort: "medium" | "high" | "xhigh";
+  readonly forbiddenCredentialValues: readonly string[];
+  readonly runner?: AnalysisContainerRunner;
+  readonly turnDriver?: AgenticTurnDriver;
+  readonly brokerFactory?: (options: RepositoryToolBrokerOptions) => RepositoryToolBroker;
+  readonly onToolEvent?: Parameters<typeof runAgenticReview>[0]["onToolEvent"];
+  readonly now?: () => number;
+}
+
+export async function observeClaudeSubscriptionAuth(options: {
+  readonly image: string;
+  readonly claudeHomePath?: string;
+  readonly credential?: ClaudeCredentialMode;
+  readonly gatewayCaPath?: string;
+  readonly snapshotPath: string;
+  readonly forbiddenCredentialValues: readonly string[];
+  readonly runner?: AnalysisContainerRunner;
+}): Promise<{ readonly authenticated: true }> {
+  const runner = options.runner ?? { run: runAnalysisContainer };
+  const access = claudeProviderAccess(
+    options.credential,
+    options.claudeHomePath,
+    options.gatewayCaPath,
+  );
+  const result = await runner.run({
+    image: options.image,
+    snapshotPath: options.snapshotPath,
+    command: ["node", "/opt/grom/dist/engines/claude-auth-runner.js"],
+    environmentSource: process.env,
+    allowedEnvironmentNames: access.passthroughNames,
+    forbiddenCredentialValues: options.forbiddenCredentialValues,
+    timeoutMs: 10_000,
+    maxOutputBytes: 4_096,
+    providerControlPlane: access.controlPlane,
+  });
+  let output: unknown;
+  try {
+    output = JSON.parse(result.stdout);
+  } catch {
+    output = null;
+  }
+  if (
+    result.outcome !== "completed" ||
+    result.exitCode !== 0 ||
+    output === null ||
+    Array.isArray(output) ||
+    typeof output !== "object" ||
+    (output as Record<string, unknown>).authenticated !== true
+  ) {
+    throw new EngineExecutionError(
+      "Claude subscription OAuth profile is unavailable",
+      "provider_unavailable",
+    );
+  }
+  return { authenticated: true };
+}
+
+export class ClaudeSubscriptionEngine implements EngineAdapter<EngineRequest> {
+  readonly descriptor: EngineDescriptor;
+  readonly #reviewRunner: (
+    request: EngineRequest,
+    prompt: string,
+    signal: AbortSignal,
+  ) => Promise<Awaited<ReturnType<typeof runAgenticReview>>>;
+  readonly #now: () => number;
+  readonly #effort: "medium" | "high" | "xhigh";
+
+  constructor(options: ClaudeSubscriptionEngineOptions) {
+    const access = claudeProviderAccess(
+      options.credential,
+      options.claudeHomePath,
+      options.gatewayCaPath,
+    );
+    this.#now = options.now ?? Date.now;
+    this.#effort = options.effort;
+    this.descriptor = Object.freeze({
+      protocolVersion: engineAdapterProtocolVersion,
+      adapterId: "claude-subscription",
+      adapterVersion: "0.3.281",
+      model: options.model,
+      credentialMode: access.credentialMode,
+      quotaVisibility: "unreadable",
+      workflows: Object.freeze([
+        "pull_request_review",
+        "issue_triage",
+        "issue_specification",
+      ] as const),
+      outputSchemaIds: Object.freeze([
+        reviewSchemaId,
+        triageSchemaId,
+        issueSpecificationSchemaId,
+      ] as const),
+      requiredEnvironmentNames: Object.freeze(access.requiredEnvironmentNames),
+      reviewProtocol: "repo_tools_v1",
+    });
+    this.#reviewRunner = async (request, prompt, signal) =>
+      await runAgenticReview({
+        request,
+        prompt,
+        signal,
+        driver:
+          options.turnDriver ??
+          new ClaudeTurnDriver({
+            providerImage: options.image,
+            ...(options.claudeHomePath === undefined
+              ? {}
+              : { claudeHomePath: options.claudeHomePath }),
+            ...(options.credential === undefined ? {} : { credential: options.credential }),
+            ...(options.gatewayCaPath === undefined
+              ? {}
+              : { gatewayCaPath: options.gatewayCaPath }),
+            model: options.model,
+            effort: options.effort,
+            forbiddenCredentialValues: options.forbiddenCredentialValues,
+            ...(options.now === undefined ? {} : { now: options.now }),
+          }),
+        tools: repositoryDynamicTools,
+        baseInstructions:
+          request.workflow === "pull_request_review"
+            ? leadReviewInstructions
+            : request.workflow === "issue_triage"
+              ? issueAnalysisInstructions
+              : issueSpecificationInstructions,
+        outputSchema:
+          request.workflow === "pull_request_review"
+            ? canonicalAgenticReviewTurnOutputSchema
+            : request.workflow === "issue_triage"
+              ? canonicalIssueAnalysisOutputSchema
+              : canonicalIssueSpecificationOutputSchema,
+        computeImage: options.computeImage ?? options.image,
+        forbiddenCredentialValues: options.forbiddenCredentialValues,
+        ...(options.brokerFactory === undefined ? {} : { brokerFactory: options.brokerFactory }),
+        ...(options.now === undefined ? {} : { now: options.now }),
+        ...(options.onToolEvent === undefined ? {} : { onToolEvent: options.onToolEvent }),
+      });
+  }
+
+  async execute(request: EngineRequest, signal: AbortSignal): Promise<EngineAdapterResult> {
+    if (signal.aborted)
+      throw new EngineExecutionError("Claude execution was cancelled", "cancelled");
+    const timeoutMs = request.budgets.deadlineAtMs - this.#now();
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 100) {
+      throw new EngineExecutionError("Claude execution deadline elapsed", "timeout");
+    }
+    const prompt = promptFor(request, this.descriptor, this.#effort);
+    const startedAtMs = this.#now();
+    let result: Awaited<ReturnType<typeof runAgenticReview>>;
+    try {
+      result = await this.#reviewRunner(request, prompt, signal);
+    } catch (error) {
+      if (error instanceof EngineExecutionError) throw error;
+      throw new EngineExecutionError(
+        "Claude agentic workflow failed",
+        signal.aborted ? "cancelled" : "process_failed",
+        null,
+        error instanceof Error ? error.message : "unknown Claude review failure",
+      );
+    }
+    const rawOutput = result.rawOutput;
+    // Anthropic does not include cache reads in input_tokens, unlike codex semantics,
+    // where cached is a subset of input.
+    const cacheReadInputTokens = result.usage.cachedInputTokens;
+    const weightedTokens =
+      billedInputTokens("claude", result.usage.inputTokens, result.usage.cacheWriteInputTokens) +
+      result.usage.outputTokens +
+      result.usage.reasoningTokens;
+    const budgetExhausted = weightedTokens > request.budgets.maxWeightedTokens;
+    return {
+      protocolVersion: engineAdapterProtocolVersion,
+      workflow: request.workflow,
+      outputContractVersion:
+        request.workflow === "pull_request_review"
+          ? reviewContractVersion
+          : request.workflow === "issue_triage"
+            ? triageContractVersion
+            : issueSpecificationContractVersion,
+      outputSchemaId:
+        request.workflow === "pull_request_review"
+          ? reviewSchemaId
+          : request.workflow === "issue_triage"
+            ? triageSchemaId
+            : issueSpecificationSchemaId,
+      engine: {
+        adapterId: this.descriptor.adapterId,
+        adapterVersion: this.descriptor.adapterVersion,
+        model: this.descriptor.model,
+        credentialMode: this.descriptor.credentialMode,
+        quotaVisibility: this.descriptor.quotaVisibility,
+        effort: this.#effort,
+      },
+      usage: {
+        weightedTokens,
+        toolCalls: result.toolCalls,
+        costMicrounits: 0,
+        uncachedInputTokens: result.usage.inputTokens,
+        cacheReadInputTokens,
+        cacheWriteInputTokens: result.usage.cacheWriteInputTokens,
+        outputTokens: result.usage.outputTokens,
+        reasoningTokens: result.usage.reasoningTokens,
+        wallDurationMs: Math.max(0, this.#now() - startedAtMs),
+        promptChars: prompt.length,
+      },
+      responseDigest: digestJson(rawOutput),
+      rawOutput,
+      evidenceObservations: result.observations,
+      toolTrace: result.toolTrace,
+      toolTraceDigest: result.toolTraceDigest,
+      analysisCondition: budgetExhausted ? "budget_exhausted" : "complete",
+      providerPromptDigest: digestJson(prompt),
+    };
+  }
+}

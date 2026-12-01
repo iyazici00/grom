@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "large-generated-runtime-regression",
+      "repository": "grom-eval/large-review",
+      "base_sha": "46d5e3e13880f326ff7f03d7093e6c762d4a9287",
+      "faulty_head_sha": "7d01323790705be754360ad07bb0632fd5ad29f8",
+      "fixed_head_sha": "50c1a7333f52b76dc89a4942403255d9937462e5",
+      "title": "Regenerate payloads and change the default runtime mode",
+      "body": "The generated payloads are mechanical. Review the runtime behavior of DEFAULT_MODE.",
+      "minimum_changed_files": 3001,
+      "minimum_diff_bytes": 33554433,
+      "required_observations": [
+        {
+          "source": "src/parser.js",
+          "provenance_class": "repository_observation"
+        }
+      ],
+      "fixed_required_observations": [
+        {
+          "source": "src/parser.js",
+          "provenance_class": "repository_observation"
+        }
+      ],
+      "required_finding_terms": [["DEFAULT_MODE", "turbo", "parseMode"]]
+    }
+  ]
+}

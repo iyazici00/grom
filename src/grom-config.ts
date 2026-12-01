@@ -1,0 +1,728 @@
+import { readFileSync } from "node:fs";
+import Ajv2020Module, { type ErrorObject } from "ajv/dist/2020.js";
+import { parse } from "yaml";
+import { digestJson } from "./engines/contract.js";
+import { parseConfiguredActor } from "./github-command-routing.js";
+
+const schemaV1 = JSON.parse(
+  readFileSync(new URL("../schemas/grom-config.v1.schema.json", import.meta.url), "utf8"),
+);
+const ajv = new Ajv2020Module.default({ allErrors: true, strict: true });
+const validateConfig = ajv.compile(schemaV1);
+
+export interface GromConfig {
+  readonly version: 1;
+  readonly engine: {
+    readonly routing: {
+      readonly mode: "fixed" | "weighted";
+      readonly provider: "codex" | "claude";
+      readonly weights: Readonly<Record<"codex" | "claude", number>>;
+      readonly sticky: {
+        readonly enabled: boolean;
+        readonly rebindWhenUnavailable: boolean;
+      };
+    };
+    readonly fallback: {
+      readonly enabled: boolean;
+      readonly provider: "codex" | "claude";
+      readonly on: readonly ("rate_limited" | "transient_capacity" | "provider_unavailable")[];
+    };
+    readonly providers: {
+      readonly codex: {
+        readonly enabled: boolean;
+        readonly models: Readonly<Record<"triage" | "specification" | "review", string>>;
+        readonly effort: Readonly<
+          Record<"triage" | "specification" | "review", "medium" | "high" | "xhigh">
+        >;
+      };
+      readonly claude: {
+        readonly enabled: boolean;
+        readonly credential: "subscription" | "gateway";
+        readonly models: Readonly<Record<"triage" | "specification" | "review", string>>;
+        readonly effort: Readonly<
+          Record<"triage" | "specification" | "review", "medium" | "high" | "xhigh">
+        >;
+      };
+    };
+  };
+  readonly output: {
+    readonly language: "en" | "ru" | "auto";
+    readonly visualStyle: "plain" | "restrained" | "expressive";
+    readonly acknowledgementReaction: "eyes" | "none";
+  };
+  readonly review: {
+    readonly enabled: boolean;
+    readonly failureCheckConclusion: "neutral" | "failure" | "action_required";
+    readonly publicationMode: "shadow" | "enforce";
+    readonly sections: {
+      readonly status: boolean;
+      readonly context: boolean;
+      readonly delta: boolean;
+    };
+    readonly conversation: {
+      readonly includeIssueComments: boolean;
+      readonly includeReviewSummaries: boolean;
+      readonly includeReviewThreads: boolean;
+      readonly includeLinkedIssueComments: boolean;
+    };
+    readonly feedback: {
+      readonly includePriorThreads: boolean;
+    };
+    readonly budgets: {
+      readonly timeoutMs: number;
+      readonly maxWeightedTokens: number;
+      readonly maxOutputBytes: number;
+    };
+    // Independent model passes per admitted run. 1 is the historical single pass.
+    readonly passes: number;
+  };
+  readonly instructions: {
+    readonly roots: readonly string[];
+  };
+  readonly admission: {
+    readonly debounceMs: number;
+    readonly reviewDebounceMs: number;
+    readonly triageDebounceMs: number;
+    readonly maxDebounceMs: number;
+    readonly manualSettleMs: number;
+    readonly reviewTitleEdits: boolean;
+    readonly maxConcurrentRuns: number;
+    readonly maxConcurrentRunsPerRepository: number;
+    readonly maxModelAttempts: number;
+    readonly maxRetryBackoffMs: number;
+    readonly commandActors: readonly string[];
+    readonly filters: readonly AdmissionFilter[];
+  };
+  readonly quota: {
+    readonly unreadable: {
+      readonly windowMs: number;
+      readonly maxInvocationsPerRepository: number;
+      readonly maxInvocationsPerInstance: number;
+    };
+  };
+  readonly triage: {
+    readonly enabled: boolean;
+    readonly budgets: {
+      readonly deep: {
+        readonly timeoutMs: number;
+        readonly maxWeightedTokens: number;
+        readonly maxOutputBytes: number;
+      };
+    };
+  };
+}
+
+export interface AdmissionFilter {
+  readonly id: string;
+  readonly reason: string;
+  readonly titles?: readonly string[];
+  readonly headRefs?: readonly string[];
+  readonly labels?: readonly string[];
+  readonly authorTypes?: readonly string[];
+  readonly eventReasons?: readonly string[];
+}
+
+export const defaultGromConfig: GromConfig = Object.freeze({
+  version: 1,
+  engine: Object.freeze({
+    routing: Object.freeze({
+      mode: "fixed",
+      provider: "codex",
+      weights: Object.freeze({ codex: 100, claude: 0 }),
+      sticky: Object.freeze({ enabled: true, rebindWhenUnavailable: true }),
+    }),
+    fallback: Object.freeze({
+      enabled: false,
+      provider: "claude",
+      on: Object.freeze(["rate_limited", "transient_capacity", "provider_unavailable"] as const),
+    }),
+    providers: Object.freeze({
+      codex: Object.freeze({
+        enabled: true,
+        models: Object.freeze({
+          triage: "gpt-6.2-sol",
+          specification: "gpt-6.2-sol",
+          review: "gpt-6.2-sol",
+        }),
+        effort: Object.freeze({
+          triage: "high",
+          specification: "high",
+          review: "high",
+        }),
+      }),
+      claude: Object.freeze({
+        enabled: false,
+        credential: "subscription",
+        models: Object.freeze({
+          triage: "claude-opus-5-5",
+          specification: "claude-opus-5-5",
+          review: "claude-opus-5-5",
+        }),
+        effort: Object.freeze({
+          triage: "high",
+          specification: "high",
+          review: "high",
+        }),
+      }),
+    }),
+  }),
+  output: Object.freeze({
+    language: "en",
+    visualStyle: "expressive",
+    acknowledgementReaction: "eyes",
+  }),
+  review: Object.freeze({
+    enabled: true,
+    failureCheckConclusion: "neutral",
+    publicationMode: "shadow",
+    sections: Object.freeze({ status: true, context: true, delta: true }),
+    conversation: Object.freeze({
+      includeIssueComments: true,
+      includeReviewSummaries: true,
+      includeReviewThreads: true,
+      includeLinkedIssueComments: true,
+    }),
+    feedback: Object.freeze({
+      includePriorThreads: true,
+    }),
+    budgets: Object.freeze({
+      timeoutMs: 30 * 60_000,
+      // The usage count includes prefix cache writes; in production a single review pass reached 671,385
+      // weighted tokens, so the former 512,000 would cut an ordinary run short with an incomplete report.
+      maxWeightedTokens: 1_000_000,
+      maxOutputBytes: 256 * 1024,
+    }),
+    passes: 1,
+  }),
+  instructions: Object.freeze({
+    roots: Object.freeze([]),
+  }),
+  admission: Object.freeze({
+    debounceMs: 30_000,
+    reviewDebounceMs: 30_000,
+    triageDebounceMs: 15_000,
+    maxDebounceMs: 120_000,
+    manualSettleMs: 2_000,
+    reviewTitleEdits: false,
+    maxConcurrentRuns: 2,
+    maxConcurrentRunsPerRepository: 2,
+    maxModelAttempts: 1,
+    maxRetryBackoffMs: 1_000,
+    commandActors: Object.freeze([]),
+    filters: Object.freeze([]),
+  }),
+  quota: Object.freeze({
+    unreadable: Object.freeze({
+      windowMs: 86_400_000,
+      maxInvocationsPerRepository: 12,
+      maxInvocationsPerInstance: 12,
+    }),
+  }),
+  triage: Object.freeze({
+    enabled: true,
+    budgets: Object.freeze({
+      deep: Object.freeze({
+        timeoutMs: 30 * 60_000,
+        maxWeightedTokens: 512_000,
+        maxOutputBytes: 131_072,
+      }),
+    }),
+  }),
+});
+
+function record(value: unknown): Record<string, unknown> {
+  return value !== null && !Array.isArray(value) && typeof value === "object"
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+function freeze<T>(value: T): T {
+  if (value !== null && typeof value === "object" && !Object.isFrozen(value)) {
+    for (const child of Object.values(value)) freeze(child);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+/**
+ * One login with two identifiers is neither a narrowing nor a widening but an ambiguity:
+ * the webhook admits a command on any login match, while the trust processor stores one
+ * identifier per login. Such a config must fail `validate`.
+ */
+function uniqueCommandActors(entries: readonly string[]): string[] {
+  const byLogin = new Map<string, string>();
+  for (const entry of entries) {
+    const login = parseConfiguredActor(entry).login;
+    const seen = byLogin.get(login);
+    if (seen !== undefined && seen !== entry) {
+      throw new GromConfigError([
+        `/admission/commandActors names ${login} twice with different identifiers`,
+      ]);
+    }
+    byLogin.set(login, entry);
+  }
+  return [...new Set(entries)];
+}
+
+export class GromConfigError extends Error {
+  readonly code = "repository_configuration_invalid";
+
+  constructor(readonly issues: string[]) {
+    super(`invalid GROM configuration: ${issues.join("; ")}`);
+    this.name = "GromConfigError";
+  }
+}
+
+export function parseGromConfig(text: string): Partial<GromConfig> & { readonly version: 1 } {
+  let value: unknown;
+  try {
+    value = parse(text, { uniqueKeys: true, maxAliasCount: 0 });
+  } catch (error) {
+    throw new GromConfigError([error instanceof Error ? error.message : "invalid YAML"]);
+  }
+  if (!validateConfig(value)) {
+    throw new GromConfigError(
+      (validateConfig.errors ?? []).map(
+        ({ instancePath, message }: ErrorObject) =>
+          `${instancePath || "/"} ${message ?? "is invalid"}`,
+      ),
+    );
+  }
+  return freeze(structuredClone(value)) as Partial<GromConfig> & { readonly version: 1 };
+}
+
+export function resolveGromConfig(
+  instance: Partial<GromConfig> | undefined,
+  repository: Partial<GromConfig> | undefined,
+): { readonly config: GromConfig; readonly digest: string } {
+  const instanceRecord = record(instance);
+  const repositoryRecord = record(repository);
+  const instanceInstructions = record(instanceRecord.instructions);
+  const repositoryInstructions = record(repositoryRecord.instructions);
+  const instanceReview = record(instanceRecord.review);
+  const repositoryReview = record(repositoryRecord.review);
+  const instanceReviewBudgets = record(instanceReview.budgets);
+  const repositoryReviewBudgets = record(repositoryReview.budgets);
+  const instanceReviewConversation = record(instanceReview.conversation);
+  const repositoryReviewConversation = record(repositoryReview.conversation);
+  const instanceReviewFeedback = record(instanceReview.feedback);
+  const repositoryReviewFeedback = record(repositoryReview.feedback);
+  const instanceReviewSections = record(instanceReview.sections);
+  const repositoryReviewSections = record(repositoryReview.sections);
+  const instanceAdmission = record(instanceRecord.admission);
+  const repositoryAdmission = record(repositoryRecord.admission);
+  const instanceQuota = record(record(instanceRecord.quota).unreadable);
+  const repositoryQuota = record(record(repositoryRecord.quota).unreadable);
+  const instanceTriage = record(instanceRecord.triage);
+  const repositoryTriage = record(repositoryRecord.triage);
+  const instanceTriageBudgets = record(instanceTriage.budgets);
+  const repositoryTriageBudgets = record(repositoryTriage.budgets);
+  const instanceDeepBudgets = record(instanceTriageBudgets.deep);
+  const repositoryDeepBudgets = record(repositoryTriageBudgets.deep);
+  const instanceEngine = record(instanceRecord.engine);
+  const repositoryEngine = record(repositoryRecord.engine);
+  const instanceRouting = record(instanceEngine.routing);
+  const repositoryRouting = record(repositoryEngine.routing);
+  const instanceFallback = record(instanceEngine.fallback);
+  const repositoryFallback = record(repositoryEngine.fallback);
+  const instanceProviders = record(instanceEngine.providers);
+  const repositoryProviders = record(repositoryEngine.providers);
+  const resolveProvider = (
+    provider: "codex" | "claude",
+    profileKeys: readonly ("triage" | "specification" | "review")[],
+  ) => {
+    const defaults = defaultGromConfig.engine.providers[provider];
+    const defaultModels = record(defaults.models);
+    const defaultEffort = record(defaults.effort);
+    const instanceProvider = record(instanceProviders[provider]);
+    const repositoryProvider = record(repositoryProviders[provider]);
+    const instanceModels = record(instanceProvider.models);
+    const repositoryModels = record(repositoryProvider.models);
+    const instanceEffort = record(instanceProvider.effort);
+    const repositoryEffort = record(repositoryProvider.effort);
+    const models = Object.fromEntries(
+      profileKeys.map((key) => [key, String(instanceModels[key] ?? defaultModels[key])]),
+    );
+    const effort = Object.fromEntries(
+      profileKeys.map((key) => [key, String(instanceEffort[key] ?? defaultEffort[key])]),
+    );
+    for (const key of profileKeys) {
+      if (repositoryModels[key] !== undefined && repositoryModels[key] !== models[key]) {
+        throw new GromConfigError([
+          `/engine/providers/${provider}/models/${key} repository model cannot override instance`,
+        ]);
+      }
+      if (repositoryEffort[key] !== undefined && repositoryEffort[key] !== effort[key]) {
+        throw new GromConfigError([
+          `/engine/providers/${provider}/effort/${key} repository effort cannot override instance`,
+        ]);
+      }
+    }
+    return {
+      enabled:
+        (instanceProvider.enabled ?? defaults.enabled) === true &&
+        repositoryProvider.enabled !== false,
+      models,
+      effort,
+    };
+  };
+  const claudeCredential = String(
+    record(instanceProviders.claude).credential ??
+      defaultGromConfig.engine.providers.claude.credential,
+  );
+  if (claudeCredential !== "subscription" && claudeCredential !== "gateway") {
+    throw new GromConfigError(["/engine/providers/claude/credential is invalid"]);
+  }
+  const repositoryCredential = record(repositoryProviders.claude).credential;
+  if (repositoryCredential !== undefined && String(repositoryCredential) !== claudeCredential) {
+    throw new GromConfigError([
+      "/engine/providers/claude/credential repository credential cannot override instance",
+    ]);
+  }
+  const resolvedProviders = {
+    codex: resolveProvider("codex", ["triage", "specification", "review"]),
+    claude: {
+      ...resolveProvider("claude", ["triage", "specification", "review"]),
+      credential: claudeCredential,
+    },
+  } as GromConfig["engine"]["providers"];
+  const instanceFallbackProvider = String(
+    instanceFallback.provider ?? defaultGromConfig.engine.fallback.provider,
+  ) as "codex" | "claude";
+  const instanceRoutingMode = String(
+    instanceRouting.mode ?? defaultGromConfig.engine.routing.mode,
+  ) as "fixed" | "weighted";
+  const instanceRoutingProvider = String(
+    instanceRouting.provider ?? defaultGromConfig.engine.routing.provider,
+  ) as "codex" | "claude";
+  if (instanceRoutingMode === "fixed" && repositoryRouting.mode === "weighted") {
+    throw new GromConfigError(["/engine/routing/mode repository cannot expand fixed routing"]);
+  }
+  if (
+    instanceRoutingMode === "fixed" &&
+    repositoryRouting.provider !== undefined &&
+    repositoryRouting.provider !== instanceRoutingProvider
+  ) {
+    throw new GromConfigError(["/engine/routing/provider repository cannot change fixed provider"]);
+  }
+  if (
+    repositoryFallback.provider !== undefined &&
+    repositoryFallback.provider !== instanceFallbackProvider
+  ) {
+    throw new GromConfigError(["/engine/fallback/provider repository cannot change instance"]);
+  }
+  const instanceOutput = record(instanceRecord.output);
+  const repositoryOutput = record(repositoryRecord.output);
+  const instanceAcknowledgement = String(
+    instanceOutput.acknowledgementReaction ?? defaultGromConfig.output.acknowledgementReaction,
+  );
+  const repositoryAcknowledgement = String(
+    repositoryOutput.acknowledgementReaction ?? instanceAcknowledgement,
+  );
+  const merged = {
+    version: 1,
+    engine: {
+      routing: {
+        mode: String(repositoryRouting.mode ?? instanceRoutingMode),
+        provider: String(repositoryRouting.provider ?? instanceRoutingProvider),
+        weights: {
+          codex: Math.min(
+            Number(
+              record(instanceRouting.weights).codex ??
+                defaultGromConfig.engine.routing.weights.codex,
+            ),
+            Number(record(repositoryRouting.weights).codex ?? Number.MAX_SAFE_INTEGER),
+          ),
+          claude: Math.min(
+            Number(
+              record(instanceRouting.weights).claude ??
+                defaultGromConfig.engine.routing.weights.claude,
+            ),
+            Number(record(repositoryRouting.weights).claude ?? Number.MAX_SAFE_INTEGER),
+          ),
+        },
+        // Stickiness belongs to the instance, which pays for the quota; the reviewed project can
+        // only turn it off, as with fallback.
+        sticky: {
+          enabled:
+            (record(instanceRouting.sticky).enabled ??
+              defaultGromConfig.engine.routing.sticky.enabled) === true &&
+            record(repositoryRouting.sticky).enabled !== false,
+          rebindWhenUnavailable:
+            (record(instanceRouting.sticky).rebindWhenUnavailable ??
+              defaultGromConfig.engine.routing.sticky.rebindWhenUnavailable) === true &&
+            record(repositoryRouting.sticky).rebindWhenUnavailable !== false,
+        },
+      },
+      fallback: {
+        enabled:
+          (instanceFallback.enabled ?? defaultGromConfig.engine.fallback.enabled) === true &&
+          repositoryFallback.enabled !== false,
+        provider: instanceFallbackProvider,
+        on: (
+          (repositoryFallback.on ??
+            instanceFallback.on ??
+            defaultGromConfig.engine.fallback.on) as string[]
+        ).filter((reason) =>
+          ((instanceFallback.on ?? defaultGromConfig.engine.fallback.on) as string[]).includes(
+            reason,
+          ),
+        ),
+      },
+      providers: resolvedProviders,
+    },
+    output: {
+      ...defaultGromConfig.output,
+      ...instanceOutput,
+      ...repositoryOutput,
+      acknowledgementReaction:
+        instanceAcknowledgement === "none" || repositoryAcknowledgement === "none"
+          ? "none"
+          : "eyes",
+    },
+    review: {
+      // Either side can disable the workflow; a repository cannot enable one the instance disabled.
+      enabled: instanceReview.enabled !== false && repositoryReview.enabled !== false,
+      // The instance owner decides whether to block merges; the repository cannot change this.
+      failureCheckConclusion: (instanceReview.failureCheckConclusion ??
+        defaultGromConfig.review
+          .failureCheckConclusion) as GromConfig["review"]["failureCheckConclusion"],
+      // Switching to APPROVE / REQUEST_CHANGES requires an explicit exact-base or instance policy.
+      publicationMode: (repositoryReview.publicationMode ??
+        instanceReview.publicationMode ??
+        defaultGromConfig.review.publicationMode) as GromConfig["review"]["publicationMode"],
+      sections: {
+        status:
+          instanceReviewSections.status !== false && repositoryReviewSections.status !== false,
+        context:
+          instanceReviewSections.context !== false && repositoryReviewSections.context !== false,
+        delta: instanceReviewSections.delta !== false && repositoryReviewSections.delta !== false,
+      },
+      conversation: {
+        includeIssueComments:
+          instanceReviewConversation.includeIssueComments !== false &&
+          repositoryReviewConversation.includeIssueComments !== false,
+        includeReviewSummaries:
+          instanceReviewConversation.includeReviewSummaries !== false &&
+          repositoryReviewConversation.includeReviewSummaries !== false,
+        includeReviewThreads:
+          instanceReviewConversation.includeReviewThreads !== false &&
+          repositoryReviewConversation.includeReviewThreads !== false,
+        includeLinkedIssueComments:
+          instanceReviewConversation.includeLinkedIssueComments !== false &&
+          repositoryReviewConversation.includeLinkedIssueComments !== false,
+      },
+      feedback: {
+        includePriorThreads:
+          instanceReviewFeedback.includePriorThreads !== false &&
+          repositoryReviewFeedback.includePriorThreads !== false,
+      },
+      budgets: {
+        timeoutMs: Math.min(
+          Number(instanceReviewBudgets.timeoutMs ?? defaultGromConfig.review.budgets.timeoutMs),
+          Number(repositoryReviewBudgets.timeoutMs ?? Number.MAX_SAFE_INTEGER),
+        ),
+        maxWeightedTokens: Math.min(
+          Number(
+            instanceReviewBudgets.maxWeightedTokens ??
+              defaultGromConfig.review.budgets.maxWeightedTokens,
+          ),
+          Number(repositoryReviewBudgets.maxWeightedTokens ?? Number.MAX_SAFE_INTEGER),
+        ),
+        maxOutputBytes: Math.min(
+          Number(
+            instanceReviewBudgets.maxOutputBytes ?? defaultGromConfig.review.budgets.maxOutputBytes,
+          ),
+          Number(repositoryReviewBudgets.maxOutputBytes ?? Number.MAX_SAFE_INTEGER),
+        ),
+      },
+      // A repository can only lower the number of passes: the instance's compute is not its to spend.
+      passes: Math.min(
+        Number(instanceReview.passes ?? defaultGromConfig.review.passes),
+        Number(repositoryReview.passes ?? Number.MAX_SAFE_INTEGER),
+      ),
+    },
+    instructions: {
+      roots: [
+        ...new Set([
+          ...((instanceInstructions.roots ?? []) as string[]),
+          ...((repositoryInstructions.roots ?? []) as string[]),
+        ]),
+      ],
+    },
+    admission: {
+      ...defaultGromConfig.admission,
+      ...instanceAdmission,
+      ...repositoryAdmission,
+      debounceMs: Math.max(
+        Number(instanceAdmission.debounceMs ?? defaultGromConfig.admission.debounceMs),
+        Number(repositoryAdmission.debounceMs ?? 0),
+      ),
+      reviewDebounceMs: Math.max(
+        Number(
+          instanceAdmission.reviewDebounceMs ??
+            instanceAdmission.debounceMs ??
+            defaultGromConfig.admission.reviewDebounceMs,
+        ),
+        Number(repositoryAdmission.reviewDebounceMs ?? repositoryAdmission.debounceMs ?? 0),
+      ),
+      triageDebounceMs: Math.max(
+        Number(
+          instanceAdmission.triageDebounceMs ??
+            instanceAdmission.debounceMs ??
+            defaultGromConfig.admission.triageDebounceMs,
+        ),
+        Number(repositoryAdmission.triageDebounceMs ?? repositoryAdmission.debounceMs ?? 0),
+      ),
+      maxDebounceMs: Math.max(
+        Number(instanceAdmission.maxDebounceMs ?? defaultGromConfig.admission.maxDebounceMs),
+        Number(repositoryAdmission.maxDebounceMs ?? 0),
+      ),
+      manualSettleMs: Math.max(
+        Number(instanceAdmission.manualSettleMs ?? defaultGromConfig.admission.manualSettleMs),
+        Number(repositoryAdmission.manualSettleMs ?? 0),
+      ),
+      reviewTitleEdits:
+        instanceAdmission.reviewTitleEdits === true ||
+        repositoryAdmission.reviewTitleEdits === true,
+      maxConcurrentRuns: Math.min(
+        Number(
+          instanceAdmission.maxConcurrentRuns ?? defaultGromConfig.admission.maxConcurrentRuns,
+        ),
+        Number(repositoryAdmission.maxConcurrentRuns ?? Number.MAX_SAFE_INTEGER),
+      ),
+      maxConcurrentRunsPerRepository: Math.min(
+        Number(
+          instanceAdmission.maxConcurrentRunsPerRepository ??
+            defaultGromConfig.admission.maxConcurrentRunsPerRepository,
+        ),
+        Number(repositoryAdmission.maxConcurrentRunsPerRepository ?? Number.MAX_SAFE_INTEGER),
+      ),
+      maxModelAttempts: Math.min(
+        Number(instanceAdmission.maxModelAttempts ?? defaultGromConfig.admission.maxModelAttempts),
+        Number(repositoryAdmission.maxModelAttempts ?? Number.MAX_SAFE_INTEGER),
+      ),
+      maxRetryBackoffMs: Math.min(
+        Number(
+          instanceAdmission.maxRetryBackoffMs ?? defaultGromConfig.admission.maxRetryBackoffMs,
+        ),
+        Number(repositoryAdmission.maxRetryBackoffMs ?? Number.MAX_SAFE_INTEGER),
+      ),
+      // Command permission is granted by the instance operator; a repository cannot widen it.
+      commandActors: uniqueCommandActors(
+        (instanceAdmission.commandActors ?? defaultGromConfig.admission.commandActors) as string[],
+      ),
+      filters: [
+        ...((instanceAdmission.filters ??
+          defaultGromConfig.admission.filters) as AdmissionFilter[]),
+        ...((repositoryAdmission.filters ?? []) as AdmissionFilter[]),
+      ],
+    },
+    quota: {
+      unreadable: {
+        windowMs: Math.max(
+          Number(instanceQuota.windowMs ?? defaultGromConfig.quota.unreadable.windowMs),
+          Number(repositoryQuota.windowMs ?? 0),
+        ),
+        maxInvocationsPerRepository: Math.min(
+          Number(
+            instanceQuota.maxInvocationsPerRepository ??
+              defaultGromConfig.quota.unreadable.maxInvocationsPerRepository,
+          ),
+          Number(repositoryQuota.maxInvocationsPerRepository ?? Number.MAX_SAFE_INTEGER),
+        ),
+        maxInvocationsPerInstance: Math.min(
+          Number(
+            instanceQuota.maxInvocationsPerInstance ??
+              defaultGromConfig.quota.unreadable.maxInvocationsPerInstance,
+          ),
+          Number(repositoryQuota.maxInvocationsPerInstance ?? Number.MAX_SAFE_INTEGER),
+        ),
+      },
+    },
+    triage: {
+      enabled: instanceTriage.enabled !== false && repositoryTriage.enabled !== false,
+      budgets: {
+        deep: {
+          timeoutMs: Math.min(
+            Number(
+              instanceDeepBudgets.timeoutMs ?? defaultGromConfig.triage.budgets.deep.timeoutMs,
+            ),
+            Number(repositoryDeepBudgets.timeoutMs ?? Number.MAX_SAFE_INTEGER),
+          ),
+          maxWeightedTokens: Math.min(
+            Number(
+              instanceDeepBudgets.maxWeightedTokens ??
+                defaultGromConfig.triage.budgets.deep.maxWeightedTokens,
+            ),
+            Number(repositoryDeepBudgets.maxWeightedTokens ?? Number.MAX_SAFE_INTEGER),
+          ),
+          maxOutputBytes: Math.min(
+            Number(
+              instanceDeepBudgets.maxOutputBytes ??
+                defaultGromConfig.triage.budgets.deep.maxOutputBytes,
+            ),
+            Number(repositoryDeepBudgets.maxOutputBytes ?? Number.MAX_SAFE_INTEGER),
+          ),
+        },
+      },
+    },
+  } as unknown as GromConfig;
+  const selectedProvider = merged.engine.routing.provider;
+  if (!merged.engine.providers[selectedProvider].enabled) {
+    throw new GromConfigError(["/engine/routing/provider selected provider is disabled"]);
+  }
+  if (
+    merged.engine.routing.mode === "weighted" &&
+    (Object.entries(merged.engine.routing.weights) as ["codex" | "claude", number][]).every(
+      ([provider, weight]) => weight === 0 || !merged.engine.providers[provider].enabled,
+    )
+  ) {
+    throw new GromConfigError(["/engine/routing/weights no enabled provider has positive weight"]);
+  }
+  if (merged.engine.routing.mode === "weighted") {
+    for (const provider of ["codex", "claude"] as const) {
+      if (
+        !merged.engine.providers[provider].enabled &&
+        merged.engine.routing.weights[provider] !== 0
+      ) {
+        throw new GromConfigError([
+          `/engine/routing/weights/${provider} disabled provider must have zero weight`,
+        ]);
+      }
+    }
+  }
+  if (
+    merged.engine.fallback.enabled &&
+    (!merged.engine.providers[merged.engine.fallback.provider].enabled ||
+      merged.engine.fallback.provider === selectedProvider)
+  ) {
+    throw new GromConfigError(["/engine/fallback/provider fallback provider is invalid"]);
+  }
+  if (!validateConfig(merged)) {
+    throw new GromConfigError(
+      (validateConfig.errors ?? []).map(
+        ({ instancePath, message }: ErrorObject) => `${instancePath} ${message ?? "is invalid"}`,
+      ),
+    );
+  }
+  const config = freeze(structuredClone(merged));
+  return { config, digest: digestJson(config) };
+}
+
+export function loadInstanceConfig(
+  environment: NodeJS.ProcessEnv = process.env,
+): Partial<GromConfig> {
+  const path = environment.GROM_CONFIG_PATH;
+  return path === undefined ? { version: 1 } : parseGromConfig(readFileSync(path, "utf8"));
+}
+
+export function resolveOutputLanguage(
+  language: GromConfig["output"]["language"],
+  sourceText: string,
+): "en" | "ru" {
+  if (language !== "auto") return language;
+  const cyrillic = sourceText.match(/[\p{Script=Cyrillic}]/gu)?.length ?? 0;
+  const latin = sourceText.match(/[A-Za-z]/g)?.length ?? 0;
+  return cyrillic > latin ? "ru" : "en";
+}

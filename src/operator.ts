@@ -1,0 +1,354 @@
+import { createPrivateKey } from "node:crypto";
+import { readFileSync, rmSync, statSync } from "node:fs";
+import { analysisImagePresence } from "./analysis-container.js";
+import { EngineExecutionError } from "./engines/contract.js";
+import { CodexQuotaObserver } from "./engines/codex-quota-observer.js";
+import { observeClaudeSubscriptionAuth } from "./engines/claude-subscription-engine.js";
+import { GitHubInstallationTokenProvider, observeGitHubAppIdentity } from "./github-app.js";
+import { InstallationGitHubRestApi } from "./github-publication.js";
+import { loadInstanceConfig, resolveGromConfig } from "./grom-config.js";
+import {
+  claudeProvisioningFailure,
+  codexProvisioningFailure,
+  loadServeConfiguration,
+} from "./serve.js";
+import {
+  assertHostVisiblePath,
+  createOperatorProbeDirectory,
+  resolveHostStatePath,
+} from "./runtime-paths.js";
+import {
+  backupDatabasePath,
+  readSupportBundle,
+  restoreDatabasePath,
+  verifyDatabasePath,
+} from "./storage/operator-storage.js";
+import { validateReportContract } from "./report-contract.js";
+import { buildReport, renderReportMarkdown } from "./report.js";
+
+function protectedFile(path: string, label: string): string {
+  const metadata = statSync(path);
+  if (!metadata.isFile() || (metadata.mode & 0o777) !== 0o600) {
+    throw new Error(`${label} must be a mode 0600 regular file`);
+  }
+  return readFileSync(path, "utf8");
+}
+
+class AbsentEngineImageError extends Error {}
+
+export function validateConfiguration(environment: NodeJS.ProcessEnv = process.env): unknown {
+  const configuration = loadServeConfiguration(environment);
+  const resolved = resolveGromConfig(loadInstanceConfig(environment), undefined);
+  if (resolved.config.engine.providers.codex.enabled) {
+    const failure = codexProvisioningFailure(configuration);
+    if (failure !== undefined) throw new Error(failure);
+  }
+  if (resolved.config.engine.providers.claude.enabled) {
+    const failure = claudeProvisioningFailure(
+      configuration,
+      resolved.config.engine.providers.claude.credential,
+      environment,
+    );
+    if (failure !== undefined) throw new Error(failure);
+  }
+  return {
+    valid: true,
+    configurationDigest: resolved.digest,
+    repositories: configuration.githubRepositories ?? [],
+    listenAddress: `${configuration.listenHost}:${String(configuration.listenPort)}`,
+    publicationMode: resolved.config.review.publicationMode,
+  };
+}
+
+export function explainConfiguration(environment: NodeJS.ProcessEnv = process.env): unknown {
+  const instance = loadInstanceConfig(environment);
+  const resolved = resolveGromConfig(instance, undefined);
+  return {
+    configurationDigest: resolved.digest,
+    effective: resolved.config,
+    provenance: {
+      safety: "grom-v1",
+      instance: environment.GROM_CONFIG_PATH ?? "built-in defaults",
+      repository: "resolved from the exact base SHA at workflow time",
+    },
+  };
+}
+
+export async function runDoctor(environment: NodeJS.ProcessEnv = process.env): Promise<unknown> {
+  const configuration = loadServeConfiguration(environment);
+  const hostStatePath = resolveHostStatePath(environment);
+  assertHostVisiblePath(configuration.databasePath, hostStatePath, "GROM database");
+  if (configuration.codexHomePath !== undefined) {
+    assertHostVisiblePath(configuration.codexHomePath, hostStatePath, "Codex home");
+  }
+  if (configuration.claudeHomePath !== undefined) {
+    assertHostVisiblePath(configuration.claudeHomePath, hostStatePath, "Claude home");
+  }
+  const repositories = configuration.githubRepositories ?? [];
+  const privateKeyPem = protectedFile(
+    configuration.githubAppPrivateKeyPath,
+    "GitHub App private key",
+  );
+  const privateKey = createPrivateKey(privateKeyPem);
+  const identity = await observeGitHubAppIdentity({
+    appId: configuration.githubAppId,
+    privateKey,
+    nowMs: Date.now(),
+  });
+  const provider = new GitHubInstallationTokenProvider({
+    appId: configuration.githubAppId,
+    installationId: configuration.githubInstallationId,
+    privateKey,
+  });
+  const token = await provider.getToken();
+  const requiredPermissions: Readonly<Record<string, string>> = {
+    issues: "write",
+    pull_requests: "write",
+    checks: "write",
+    contents: "write",
+    metadata: "read",
+  };
+  for (const [permission, level] of Object.entries(requiredPermissions)) {
+    const observed = token.permissions[permission];
+    if (observed !== level && !(level === "read" && observed === "write"))
+      throw new Error(`GitHub App permission ${permission}:${level} is required`);
+  }
+  const api = new InstallationGitHubRestApi(provider);
+  const instanceConfig = loadInstanceConfig(environment);
+  const resolvedInstance = resolveGromConfig(instanceConfig, undefined).config;
+  const repositoryResults: Array<{
+    owner: string;
+    name: string;
+    repositoryId: string;
+  }> = [];
+  for (const repository of repositories) {
+    const observed = (await api.request(
+      "GET",
+      `/repositories/${repository.repositoryId}`,
+    )) as Record<string, unknown>;
+    const owner = observed.owner as Record<string, unknown> | undefined;
+    if (
+      String(observed.id) !== repository.repositoryId ||
+      owner?.login !== repository.owner ||
+      observed.name !== repository.name
+    ) {
+      throw new Error(
+        `GitHub repository authority mismatch for ${repository.owner}/${repository.name}`,
+      );
+    }
+    const defaultBranch = observed.default_branch;
+    if (typeof defaultBranch !== "string" || defaultBranch.length === 0) {
+      throw new Error(
+        `GitHub default branch is invalid for ${repository.owner}/${repository.name}`,
+      );
+    }
+    const branch = (await api.request(
+      "GET",
+      `/repos/${encodeURIComponent(repository.owner)}/${encodeURIComponent(repository.name)}/branches/${encodeURIComponent(defaultBranch)}`,
+    )) as Record<string, unknown>;
+    const commit = branch.commit as Record<string, unknown> | undefined;
+    if (typeof commit?.sha !== "string") {
+      throw new Error(`GitHub base SHA is invalid for ${repository.owner}/${repository.name}`);
+    }
+    repositoryResults.push({
+      owner: repository.owner,
+      name: repository.name,
+      repositoryId: repository.repositoryId,
+    });
+  }
+  const quotaSnapshot = createOperatorProbeDirectory("grom-doctor-quota-", environment);
+  let quota:
+    | Awaited<ReturnType<CodexQuotaObserver["observe"]>>
+    | { readonly visibility: "unreadable"; readonly reasonCode: string }
+    | null = null;
+  let codexStatus:
+    | { readonly enabled: false }
+    | {
+        readonly enabled: true;
+        readonly authenticated: boolean | null;
+        readonly quotaVisibility: string;
+        readonly quota: unknown;
+      } = { enabled: false };
+  const extraCredentials = [environment.ANTHROPIC_AUTH_TOKEN, environment.CLAUDE_CODE_OAUTH_TOKEN]
+    .map((value) => value?.trim() ?? "")
+    .filter((value) => value.length > 0);
+  const operatorForbiddenCredentials = [privateKeyPem, ...extraCredentials];
+  let claudeAuth: { readonly authenticated: boolean; readonly reasonCode?: string } | null = null;
+  try {
+    if (resolvedInstance.engine.providers.claude.enabled) {
+      try {
+        const failure = claudeProvisioningFailure(
+          configuration,
+          resolvedInstance.engine.providers.claude.credential,
+          environment,
+        );
+        if (failure !== undefined) throw new Error(failure);
+        if (analysisImagePresence(configuration.claudeImage as string) === "absent") {
+          throw new AbsentEngineImageError();
+        }
+        claudeAuth = await observeClaudeSubscriptionAuth({
+          image: configuration.claudeImage as string,
+          credential: resolvedInstance.engine.providers.claude.credential,
+          ...(configuration.claudeHomePath === undefined
+            ? {}
+            : { claudeHomePath: configuration.claudeHomePath }),
+          ...(configuration.claudeGatewayCaPath === undefined
+            ? {}
+            : { gatewayCaPath: configuration.claudeGatewayCaPath }),
+          snapshotPath: quotaSnapshot,
+          forbiddenCredentialValues: operatorForbiddenCredentials,
+        });
+      } catch (error) {
+        // Diagnostics must survive the very failure they exist to report.
+        claudeAuth = {
+          authenticated: false,
+          reasonCode:
+            error instanceof AbsentEngineImageError
+              ? "claude_image_missing"
+              : "claude_auth_unavailable",
+        };
+      }
+    }
+    if (resolvedInstance.engine.providers.codex.enabled) {
+      let codexAuthenticated: boolean | null = null;
+      try {
+        const failure = codexProvisioningFailure(configuration);
+        if (failure !== undefined) throw new Error(failure);
+        if (analysisImagePresence(configuration.codexImage as string) === "absent") {
+          throw new AbsentEngineImageError();
+        }
+        quota = await new CodexQuotaObserver({
+          image: configuration.codexImage as string,
+          codexHomePath: configuration.codexHomePath as string,
+          forbiddenCredentialValues: operatorForbiddenCredentials,
+        }).observe(quotaSnapshot, new AbortController().signal);
+        codexAuthenticated = quota.visibility === "readable" ? true : null;
+      } catch (error) {
+        quota = {
+          visibility: "unreadable",
+          reasonCode:
+            error instanceof AbsentEngineImageError
+              ? "codex_image_missing"
+              : error instanceof EngineExecutionError
+                ? error.code
+                : "quota_observation_failed",
+        };
+      }
+      codexStatus = {
+        enabled: true,
+        authenticated: codexAuthenticated,
+        quotaVisibility: quota.visibility,
+        quota,
+      };
+    }
+  } finally {
+    rmSync(quotaSnapshot, { recursive: true, force: true });
+  }
+  return {
+    ready: true,
+    app: identity,
+    permissions: requiredPermissions,
+    repositories: repositoryResults,
+    storage: verifyDatabasePath(configuration.databasePath),
+    providers: {
+      codex: codexStatus,
+      claude: claudeAuth === null ? { enabled: false } : { enabled: true, ...claudeAuth },
+    },
+    quotaVisibility: quota?.visibility ?? "not_applicable",
+    quota,
+    publicationMode: resolvedInstance.review.publicationMode,
+  };
+}
+
+export function createSupportBundle(
+  runId: string,
+  environment: NodeJS.ProcessEnv = process.env,
+): unknown {
+  if (!/^[A-Za-z0-9:_-]{1,200}$/.test(runId)) throw new Error("run ID is invalid");
+  const configuration = loadServeConfiguration(environment);
+  return readSupportBundle(configuration.databasePath, runId);
+}
+
+export async function backupDatabase(
+  output: string,
+  environment: NodeJS.ProcessEnv = process.env,
+): Promise<unknown> {
+  const sourcePath = loadServeConfiguration(environment).databasePath;
+  assertHostVisiblePath(
+    output,
+    resolveHostStatePath(environment),
+    "backup output",
+    "outside-snapshots",
+  );
+  const target = await backupDatabasePath(sourcePath, output);
+  return { output: target, ...verifyDatabasePath(target) };
+}
+
+export async function restoreDatabase(
+  input: string,
+  output: string,
+  environment: NodeJS.ProcessEnv = process.env,
+): Promise<unknown> {
+  assertHostVisiblePath(
+    output,
+    resolveHostStatePath(environment),
+    "restore database",
+    "outside-snapshots",
+  );
+  const target = await restoreDatabasePath(input, output);
+  return { database: target, ...verifyDatabasePath(target) };
+}
+
+export async function createReport(
+  options: {
+    readonly sinceMs: number;
+    readonly format: "markdown" | "json";
+    readonly refreshFeedback: boolean;
+    readonly nowMs?: number;
+  },
+  environment: NodeJS.ProcessEnv = process.env,
+): Promise<string> {
+  const databasePath = environment.GROM_DATABASE_PATH;
+  if (databasePath === undefined || databasePath.length === 0) {
+    throw new Error("GROM_DATABASE_PATH is required");
+  }
+  let api: InstallationGitHubRestApi | undefined;
+  let repositories: ReturnType<typeof loadServeConfiguration>["githubRepositories"];
+  if (options.refreshFeedback) {
+    const configuration = loadServeConfiguration(environment);
+    const privateKey = createPrivateKey(
+      protectedFile(configuration.githubAppPrivateKeyPath, "GitHub App private key"),
+    );
+    api = new InstallationGitHubRestApi(
+      new GitHubInstallationTokenProvider({
+        appId: configuration.githubAppId,
+        installationId: configuration.githubInstallationId,
+        privateKey,
+      }),
+    );
+    repositories = configuration.githubRepositories ?? [];
+  }
+  const nowMs = options.nowMs ?? Date.now();
+  const built = await buildReport({
+    databasePath,
+    sinceMs: nowMs - options.sinceMs,
+    nowMs,
+    instanceId: environment.GROM_INSTANCE_ID ?? "default",
+    ...(api === undefined ? {} : { feedbackApi: api }),
+    ...(repositories === undefined ? {} : { repositories }),
+  });
+  const violations = validateReportContract(built);
+  // A contract drift must not remove diagnostics from the operator: warn, never fail the report.
+  const report =
+    violations.length === 0
+      ? built
+      : {
+          ...built,
+          warnings: [
+            ...built.warnings,
+            { code: "report_schema_invalid", count: violations.length },
+          ],
+        };
+  for (const violation of violations) process.stderr.write(`report_schema_invalid ${violation}\n`);
+  return options.format === "json" ? JSON.stringify(report) : renderReportMarkdown(report);
+}

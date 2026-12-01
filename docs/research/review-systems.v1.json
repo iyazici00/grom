@@ -1,0 +1,154 @@
+{
+  "schema_version": "grom-research-corpus.v1",
+  "checked_at": "2026-09-03",
+  "open_implementations": [
+    {
+      "id": "alibaba-open-code-review",
+      "name": "Alibaba Open Code Review",
+      "checked_at": "2026-09-03",
+      "upstream": "https://github.com/alibaba/open-code-review.git",
+      "revision": "5679f44a07a17cbd88e8a7341b4f72a4a2b191cf",
+      "source_kind": "open_source",
+      "license": "Apache-2.0",
+      "license_evidence": "https://github.com/alibaba/open-code-review/blob/5679f44a07a17cbd88e8a7341b4f72a4a2b191cf/LICENSE",
+      "purpose": "Repository exploration, immutable run evidence and coverage baselines",
+      "mechanisms": ["repository_tools", "run_manifest", "tool_trace"]
+    },
+    {
+      "id": "chatgpt-code-review",
+      "name": "ChatGPT-CodeReview",
+      "checked_at": "2026-09-03",
+      "upstream": "https://github.com/anc95/ChatGPT-CodeReview.git",
+      "revision": "8bd66227f057f21e847a8c27c9b356c25271d292",
+      "source_kind": "open_source",
+      "license": "ISC",
+      "license_evidence": "https://github.com/anc95/ChatGPT-CodeReview/blob/8bd66227f057f21e847a8c27c9b356c25271d292/LICENSE",
+      "purpose": "Negative baseline for per-file diff review",
+      "mechanisms": ["diff_only", "single_pass"]
+    },
+    {
+      "id": "git-lrc",
+      "name": "git-lrc",
+      "checked_at": "2026-09-03",
+      "upstream": "https://github.com/HexmosTech/git-lrc.git",
+      "revision": "6b8839581d42e91825d50c3528ae3c127131540d",
+      "source_kind": "source_available",
+      "license": "LicenseRef-git-lrc-fair-code",
+      "license_evidence": "https://github.com/HexmosTech/git-lrc/blob/6b8839581d42e91825d50c3528ae3c127131540d/LICENSE.md",
+      "purpose": "Small local-review baseline",
+      "mechanisms": ["local_review", "repository_context"]
+    },
+    {
+      "id": "kodus-kody",
+      "name": "Kodus/Kody",
+      "checked_at": "2026-09-03",
+      "upstream": "https://github.com/kodustech/kodus-ai.git",
+      "revision": "f3bb2a82b7d84c92844d51fca003c4069437e074",
+      "source_kind": "mixed_license",
+      "license": "AGPL-3.0-only except enterprise paths",
+      "license_evidence": "https://github.com/kodustech/kodus-ai/blob/f3bb2a82b7d84c92844d51fca003c4069437e074/license.md",
+      "purpose": "Agent orchestration, completion and recall experiments",
+      "mechanisms": ["completion_gate", "resampling", "evaluation"]
+    },
+    {
+      "id": "pr-agent",
+      "name": "PR-Agent",
+      "checked_at": "2026-09-03",
+      "upstream": "https://github.com/The-PR-Agent/pr-agent.git",
+      "revision": "11ac0f56f374738b4eb6da424721b75c3c427040",
+      "source_kind": "open_source",
+      "license": "MIT",
+      "license_evidence": "https://github.com/The-PR-Agent/pr-agent/blob/11ac0f56f374738b4eb6da424721b75c3c427040/LICENSE",
+      "purpose": "Legacy Qodo baseline; not evidence for the closed Qodo 2 backend",
+      "mechanisms": ["diff_context", "self_reflection"]
+    },
+    {
+      "id": "presubmit-ai-reviewer",
+      "name": "Presubmit AI Reviewer",
+      "checked_at": "2026-09-03",
+      "upstream": "https://github.com/presubmit/ai-reviewer.git",
+      "revision": "c8604503f68ef36ac0fcfec558140a149ab1b225",
+      "source_kind": "open_source",
+      "license": "MIT",
+      "license_evidence": "https://github.com/presubmit/ai-reviewer/blob/c8604503f68ef36ac0fcfec558140a149ab1b225/LICENSE",
+      "purpose": "Compact agentic review baseline",
+      "mechanisms": ["repository_tools", "review_loop"]
+    },
+    {
+      "id": "shippie",
+      "name": "Shippie",
+      "checked_at": "2026-09-03",
+      "upstream": "https://github.com/mattzcarey/shippie.git",
+      "revision": "23e91d0c3ed12950c5de591e9e11d9b0c6dbf3f8",
+      "source_kind": "open_source",
+      "license": "MIT",
+      "license_evidence": "https://github.com/mattzcarey/shippie/blob/23e91d0c3ed12950c5de591e9e11d9b0c6dbf3f8/LICENSE",
+      "purpose": "Thin full-checkout agent loop and project-instruction baseline",
+      "mechanisms": ["full_checkout", "shell_tools", "project_instructions"]
+    },
+    {
+      "id": "sweep",
+      "name": "Sweep",
+      "checked_at": "2026-09-03",
+      "upstream": "https://github.com/sweepai/sweep.git",
+      "revision": "a8b8b67bda4f89faac9314d34e7c7d5a64f76046",
+      "source_kind": "mixed_license",
+      "license": "LicenseRef-Sweep-EE with MIT portions",
+      "license_evidence": "https://github.com/sweepai/sweep/blob/a8b8b67bda4f89faac9314d34e7c7d5a64f76046/LICENSE",
+      "purpose": "Historical retrieval and review-pipeline baseline",
+      "mechanisms": ["code_search", "repository_index", "review_pipeline"]
+    },
+    {
+      "id": "vercel-openreview",
+      "name": "Vercel OpenReview",
+      "checked_at": "2026-09-03",
+      "upstream": "https://github.com/vercel-labs/openreview.git",
+      "revision": "672deb21e70e471e0536d5ad7a67c14b8359e97e",
+      "source_kind": "public_source_license_unverified",
+      "license": "NOASSERTION",
+      "license_evidence": "https://github.com/vercel-labs/openreview/tree/672deb21e70e471e0536d5ad7a67c14b8359e97e",
+      "purpose": "Full-checkout sandbox and repository-tool baseline",
+      "mechanisms": ["full_checkout", "sandbox", "repository_tools"]
+    }
+  ],
+  "closed_products": [
+    {
+      "id": "coderabbit",
+      "name": "CodeRabbit",
+      "checked_at": "2026-09-03",
+      "official_sources": ["https://docs.coderabbit.ai/reference/configuration"],
+      "evidence_boundary": "Product behavior only; public review backend is unavailable"
+    },
+    {
+      "id": "github-copilot",
+      "name": "GitHub Copilot code review",
+      "checked_at": "2026-09-03",
+      "official_sources": ["https://docs.github.com/en/copilot/concepts/agents/code-review"],
+      "evidence_boundary": "Documented product behavior only"
+    },
+    {
+      "id": "graphite",
+      "name": "Graphite Reviewer",
+      "checked_at": "2026-09-03",
+      "official_sources": ["https://graphite.com/docs/ai-review-customization"],
+      "evidence_boundary": "Documented product behavior only"
+    },
+    {
+      "id": "greptile",
+      "name": "Greptile",
+      "checked_at": "2026-09-03",
+      "official_sources": [
+        "https://www.greptile.com/docs/code-review-bot/custom-context",
+        "https://www.greptile.com/docs/code-review/greptile-config"
+      ],
+      "evidence_boundary": "Documentation describes context behavior, not backend implementation"
+    },
+    {
+      "id": "qodo-2",
+      "name": "Qodo 2",
+      "checked_at": "2026-09-03",
+      "official_sources": ["https://docs.qodo.ai/code-review"],
+      "evidence_boundary": "Closed product; PR-Agent is a legacy baseline, not its source"
+    }
+  ]
+}

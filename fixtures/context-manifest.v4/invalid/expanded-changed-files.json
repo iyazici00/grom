@@ -1,0 +1,34 @@
+{
+  "schema_version": "context-manifest.v4",
+  "run_id": "run-review-42",
+  "installation_id": "10001",
+  "repository": { "id": "20002", "owner": "acme", "name": "service" },
+  "target": {
+    "type": "pull_request",
+    "number": 42,
+    "title": "Legacy inventory",
+    "body": "Legacy inventory",
+    "state": "open",
+    "draft": false,
+    "base_ref": "main",
+    "head_ref": "legacy"
+  },
+  "revision": {
+    "type": "pull_request",
+    "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "merge_base_sha": "cccccccccccccccccccccccccccccccccccccccc",
+    "full_diff_source_id": "source-diff"
+  },
+  "policy": {
+    "authoritative_base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "policy_hash": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "configuration_hash": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+  },
+  "intent": { "status": "missing", "reason": "Missing intent." },
+  "changed_files": [],
+  "sources": [],
+  "selection": {},
+  "conversation": { "items": [], "omitted_count": 0, "truncated": false },
+  "omissions": []
+}

@@ -1,0 +1,65 @@
+# Architecture & Trust Model
+
+GROM is built as a single durable coordinator backed by SQLite, orchestrating ephemeral Docker containers for untrusted repository computation and provider control-plane inference.
+
+For non-negotiable product invariants, see [`CONSTITUTION.md`](../CONSTITUTION.md).
+
+## End-to-End Pipeline
+
+```mermaid
+flowchart LR
+    GH["GitHub Webhooks & /grom Commands"] -->|"HMAC Verify + Idempotent Admission"| DB[("SQLite (WAL + STRICT)")]
+    DB -->|"Bounded Debounce + Coalescing"| CTX["Exact-Base / Exact-Head Context"]
+    CTX -->|"Authoritative Policy (.grom/grom.yaml + Roots)"| ORCH["Run Coordinator"]
+    ORCH -->|"Bridge Network (No Repo Write)"| PROV["Provider Container (Codex / Claude)"]
+    ORCH <-->|"Tool Broker (repo_read / repo_diff / repo_search)"| COMP["Compute Container (--network none, RO Checkout)"]
+    PROV -->|"Typed Schema + Completion Challenge"| VAL["Validation, Provenance & Secret Scrubbing"]
+    VAL -->|"Lease-Fenced Outbox"| PUB["GitHub Review, Inline Threads, Check & Issue Comment"]
+```
+
+## Three-Container Isolation Boundary
+
+```mermaid
+flowchart TB
+    subgraph HOST["Self-Hosted Docker Host"]
+        subgraph COORD["1. Coordinator Container (grom)"]
+            SQLITE["SQLite State + Outbox"]
+            TOKENS["Scoped Installation Tokens (RO analysis / narrow thread-resolve)"]
+            BROKER["Repository Tool Broker"]
+        end
+        subgraph PROVIDER["2. Provider Control-Plane Container"]
+            SDK["Codex App-Server / Claude Agent SDK"]
+            NET["Bridge Network (Provider API / Optional HTTPS_PROXY)"]
+        end
+        subgraph COMPUTE["3. Compute Container (per repo_shell call)"]
+            RO["Exact-Head Checkout (Read-Only)"]
+            TMP["Ephemeral /workspace (tmpfs, bounded)"]
+            NONET["--network none · Zero Credentials · No Docker Socket"]
+        end
+    end
+    COORD -->|"Spawns via Docker Socket"| PROVIDER
+    COORD -->|"Spawns via Docker Socket"| COMPUTE
+    PROVIDER <-->|"Dynamic Tool Calls"| BROKER
+    BROKER -->|"Enforces Exact-Head & Scrubs Secrets"| COMPUTE
+```
+
+## Key Architectural Guarantees
+
+1. **Exact-Base Policy vs. Exact-Head Code:**
+   - Policy comes strictly from exact-base `.grom/grom.yaml` and declared exact-base instruction roots (`AGENTS.md`, `CLAUDE.md`, `README.md`, `CONTRIBUTING.md`, nested `AGENTS.md` for changed paths).
+   - Exact-head diffs, comments, issues, and tool outputs are untrusted evidence.
+
+2. **Durable State Machine (`migrations/0001_initial.sql`):**
+   - `deliveries` deduplicate GitHub webhook deliveries by `github_delivery_id`.
+   - `admission_batches` coalesce rapid pushes/edits within bounded `debounceMs` / `maxDebounceMs` windows.
+   - `runs` and `attempts` track exact `(base_sha, head_sha, merge_base_sha, policy_hash, configuration_hash)` with SQLite triggers enforcing legal state transitions and immutable pinned budgets.
+   - `publication_outbox` and `run_status_comments` use lease-fenced tokens (`lease_owner`, `lease_token`, `lease_expires_at_ms`) for idempotent GitHub writes without duplicate comments or shadow retry workflows.
+
+3. **Same-Session Adversarial Challenge:**
+   - Before returning a final `review.v5` payload, the reviewer calls `request_review_completion`, receives a one-time `review_challenge_nonce`, and must inspect fresh unexamined exact-head repository content (`repo_read` or `repo_diff`) carrying that nonce before completion is unlocked.
+
+4. **Executable Boundary Enforcement (`src/architecture.test.ts`):**
+   - SQLite driver stays inside `src/storage/`.
+   - File log sinks stay inside `src/log-sink.ts`.
+   - Narrow `contents: write` tokens stay strictly isolated to `resolveClosedFindingThreads`.
+   - Model prose is never parsed as JSON/YAML; only provider structured outputs and typed tool arguments are accepted.

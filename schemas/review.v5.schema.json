@@ -1,0 +1,411 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:grom:schema:review:v5",
+  "title": "GROM model-owned review result v5",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "installation_id",
+    "repository",
+    "pull_request",
+    "run_id",
+    "merge_base_sha",
+    "base_sha",
+    "head_sha",
+    "policy_hash",
+    "configuration_hash",
+    "engine",
+    "conclusion",
+    "overview",
+    "summary",
+    "risk",
+    "coverage",
+    "checks",
+    "unverified_assumptions",
+    "human_review_needs",
+    "findings"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "review.v5"
+    },
+    "installation_id": {
+      "$ref": "#/$defs/githubId"
+    },
+    "repository": {
+      "$ref": "#/$defs/repository"
+    },
+    "pull_request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["number"],
+      "properties": {
+        "number": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "run_id": {
+      "$ref": "#/$defs/id"
+    },
+    "merge_base_sha": {
+      "$ref": "#/$defs/gitObjectId"
+    },
+    "base_sha": {
+      "$ref": "#/$defs/gitObjectId"
+    },
+    "head_sha": {
+      "$ref": "#/$defs/gitObjectId"
+    },
+    "policy_hash": {
+      "$ref": "#/$defs/digest"
+    },
+    "configuration_hash": {
+      "$ref": "#/$defs/digest"
+    },
+    "engine": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["adapter", "adapter_version", "model", "credential_mode"],
+      "properties": {
+        "adapter": {
+          "$ref": "#/$defs/id"
+        },
+        "adapter_version": {
+          "$ref": "#/$defs/id"
+        },
+        "model": {
+          "$ref": "#/$defs/id"
+        },
+        "credential_mode": {
+          "$ref": "#/$defs/id"
+        },
+        "effort": {
+          "$ref": "#/$defs/id"
+        },
+        "provider": {
+          "$ref": "#/$defs/id"
+        }
+      }
+    },
+    "conclusion": {
+      "description": "Overall result: INSUFFICIENT_EVIDENCE unless coverage is complete and unverified_assumptions is empty; otherwise CLEAN with no findings, NO_BLOCKERS with informational findings only, CHANGES_SUGGESTED when suggested is strongest, or CHANGES_REQUIRED when any finding is required.",
+      "enum": [
+        "CLEAN",
+        "NO_BLOCKERS",
+        "CHANGES_SUGGESTED",
+        "CHANGES_REQUIRED",
+        "INSUFFICIENT_EVIDENCE"
+      ]
+    },
+    "overview": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["purpose", "changes", "files"],
+      "properties": {
+        "purpose": {
+          "$ref": "#/$defs/prose",
+          "description": "What the pull request changes and why, stated for a reviewer."
+        },
+        "changes": {
+          "type": "array",
+          "description": "The material changes, ordered by reviewer importance.",
+          "items": {
+            "$ref": "#/$defs/prose"
+          }
+        },
+        "files": {
+          "type": "array",
+          "description": "Changed files that materially help a reviewer navigate the pull request.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "role"],
+            "properties": {
+              "path": {
+                "$ref": "#/$defs/id"
+              },
+              "role": {
+                "$ref": "#/$defs/prose",
+                "description": "How this file contributes to the pull request, not a syntax-level recap."
+              }
+            }
+          }
+        }
+      }
+    },
+    "summary": {
+      "$ref": "#/$defs/prose"
+    },
+    "risk": {
+      "enum": ["none", "low", "medium", "high", "critical"]
+    },
+    "coverage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "context_manifest_digest", "inventory_digest", "reviewed", "omitted"],
+      "properties": {
+        "status": {
+          "enum": ["complete", "partial", "insufficient"]
+        },
+        "context_manifest_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "inventory_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "reviewed": {
+          "$ref": "#/$defs/setDigest"
+        },
+        "omitted": {
+          "$ref": "#/$defs/setDigest"
+        }
+      }
+    },
+    "checks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "status"],
+        "properties": {
+          "obligation_id": {
+            "$ref": "#/$defs/id",
+            "description": "Verbatim id of the coordinator-issued maintainer obligation this check answers; absent for the model's own checks."
+          },
+          "name": {
+            "$ref": "#/$defs/prose"
+          },
+          "status": {
+            "enum": ["passed", "failed", "skipped", "unavailable"]
+          },
+          "evidence": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/evidence"
+            }
+          }
+        }
+      }
+    },
+    "unverified_assumptions": {
+      "description": "Concrete unresolved claims about exact-head code behaviour that the supplied tools could have settled. A non-empty array requires conclusion INSUFFICIENT_EVIDENCE even when coverage is complete. A claim code review cannot settle by its nature belongs in human_review_needs instead.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["claim", "impact"],
+        "properties": {
+          "claim": {
+            "$ref": "#/$defs/prose"
+          },
+          "impact": {
+            "$ref": "#/$defs/prose"
+          }
+        }
+      }
+    },
+    "human_review_needs": {
+      "description": "Claims code review cannot settle by its nature: a person's authority, a product or business decision, an agreement outside the repository. Never affects the conclusion; area is what a person must confirm, reason is why code cannot answer it.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["area", "reason"],
+        "properties": {
+          "area": {
+            "$ref": "#/$defs/prose"
+          },
+          "reason": {
+            "$ref": "#/$defs/prose"
+          }
+        }
+      }
+    },
+    "prior_finding_statuses": {
+      "description": "Model-owned verdict on each prior finding of this subject, keyed by the fingerprint the coordinator supplied with that finding. Silence about a fingerprint is not a status: the coordinator reads it as not_examined. fixed asserts the change closed the defect and carries evidence taken at the exact head; withdrawn retracts the earlier claim and says why; still_open keeps it. A fingerprint the coordinator did not supply is rejected.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["fingerprint", "status"],
+        "properties": {
+          "fingerprint": {
+            "$ref": "#/$defs/digest"
+          },
+          "status": {
+            "enum": ["fixed", "still_open", "withdrawn", "not_examined"]
+          },
+          "reason": {
+            "$ref": "#/$defs/prose"
+          },
+          "evidence": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/evidence"
+            }
+          }
+        }
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/finding"
+      }
+    }
+  },
+  "$defs": {
+    "id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "prose": {
+      "type": "string",
+      "minLength": 1
+    },
+    "githubId": {
+      "type": "string",
+      "pattern": "^[1-9][0-9]*$"
+    },
+    "gitObjectId": {
+      "type": "string",
+      "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+    },
+    "digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "repository": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "owner", "name"],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/githubId"
+        },
+        "owner": {
+          "$ref": "#/$defs/id"
+        },
+        "name": {
+          "$ref": "#/$defs/id"
+        }
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provenance_class", "claim", "source", "content_digest"],
+      "properties": {
+        "provenance_class": {
+          "enum": [
+            "repository_observation",
+            "reproduced_test",
+            "ci_result",
+            "official_documentation",
+            "dependency_source",
+            "security_advisory",
+            "independent_engine",
+            "authorized_human",
+            "local_experiment",
+            "inference"
+          ]
+        },
+        "claim": {
+          "$ref": "#/$defs/prose"
+        },
+        "source": {
+          "$ref": "#/$defs/prose"
+        },
+        "version": {
+          "$ref": "#/$defs/prose"
+        },
+        "retrieved_at": {
+          "$ref": "#/$defs/prose"
+        },
+        "exit_status": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "content_digest": {
+          "$ref": "#/$defs/digest"
+        }
+      }
+    },
+    "finding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "severity",
+        "actionability",
+        "category",
+        "title",
+        "body",
+        "location",
+        "confidence"
+      ],
+      "properties": {
+        "severity": {
+          "description": "Consequence if the defect reaches production, by how hard it is to undo: critical loses or corrupts money, data or access and needs manual repair; high is visible in production but undone by a rollback or a retry; medium needs particular inputs, load or timing, or is confined to what operators observe; low does not leave readability, style or internal documents.",
+          "enum": ["low", "medium", "high", "critical"]
+        },
+        "actionability": {
+          "description": "Required author action, independent of severity: informational needs no change, suggested is desirable but optional, and required must be fixed before merge. A policy finding is never required.",
+          "enum": ["informational", "suggested", "required"]
+        },
+        "category": {
+          "description": "policy names a repository rule the change disobeys without a defect in behaviour; it is never required, because the rule owner decides whether it blocks.",
+          "enum": [
+            "correctness",
+            "security",
+            "reliability",
+            "performance",
+            "maintainability",
+            "testing",
+            "documentation",
+            "policy"
+          ]
+        },
+        "title": {
+          "$ref": "#/$defs/prose"
+        },
+        "body": {
+          "$ref": "#/$defs/prose"
+        },
+        "suggestion": {
+          "$ref": "#/$defs/prose"
+        },
+        "location": {
+          "$ref": "urn:grom:schema:finding-location:v1"
+        },
+        "confidence": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/evidence"
+          }
+        }
+      }
+    },
+    "setDigest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["count", "digest"],
+      "properties": {
+        "count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "digest": {
+          "$ref": "#/$defs/digest"
+        }
+      }
+    }
+  }
+}

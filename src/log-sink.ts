@@ -1,0 +1,173 @@
+import {
+  closeSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeSync,
+} from "node:fs";
+import { isAbsolute, join } from "node:path";
+import { assertHostVisiblePath, resolveHostStatePath } from "./runtime-paths.js";
+
+const currentFileName = "grom.jsonl";
+const archivePattern = /^grom-[0-9TZ.-]+\.jsonl$/u;
+
+export interface LogFileOptions {
+  readonly directory: string;
+  readonly maxFileBytes: number;
+  readonly maxFiles: number;
+  readonly maxTotalBytes: number;
+}
+
+export interface RotatingFileSink {
+  write(line: string): void;
+  close(): void;
+}
+
+function readBoundedInteger(
+  environment: NodeJS.ProcessEnv,
+  name: string,
+  fallback: number,
+  minimum: number,
+  maximum: number,
+): number {
+  const raw = environment[name];
+  if (raw === undefined) return fallback;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < minimum || value > maximum) {
+    throw new Error(`${name} must be an integer between ${minimum} and ${maximum}`);
+  }
+  return value;
+}
+
+export function loadLogFileOptions(
+  environment: NodeJS.ProcessEnv = process.env,
+): LogFileOptions | undefined {
+  const enabled = environment.GROM_LOG_FILE_ENABLED;
+  if (enabled !== undefined && enabled !== "true" && enabled !== "false") {
+    throw new Error("GROM_LOG_FILE_ENABLED must be true or false");
+  }
+  if (enabled === "false") return undefined;
+
+  const hostStatePath = environment.GROM_HOST_STATE_PATH;
+  const configured = environment.GROM_LOG_DIRECTORY;
+  const directory =
+    configured ?? (hostStatePath === undefined ? undefined : join(hostStatePath, "logs"));
+  if (directory === undefined) return undefined;
+  if (!isAbsolute(directory)) throw new Error("GROM_LOG_DIRECTORY must be absolute");
+  // Snapshot cleanup removes everything under its parent: the log descriptor stays valid, so the
+  // incarnation's entire durable log would silently go to an unlinked inode.
+  assertHostVisiblePath(directory, resolveHostStatePath(environment), "GROM_LOG_DIRECTORY");
+
+  const maxFileMib = readBoundedInteger(environment, "GROM_LOG_MAX_FILE_MIB", 32, 1, 256);
+  const maxFiles = readBoundedInteger(environment, "GROM_LOG_MAX_FILES", 16, 2, 64);
+  const maxTotalMib = readBoundedInteger(environment, "GROM_LOG_MAX_TOTAL_MIB", 512, 8, 8192);
+  if (maxTotalMib < maxFileMib * 2) {
+    throw new Error("GROM_LOG_MAX_TOTAL_MIB must be at least twice GROM_LOG_MAX_FILE_MIB");
+  }
+  return {
+    directory,
+    maxFileBytes: maxFileMib * 1024 * 1024,
+    maxFiles,
+    maxTotalBytes: maxTotalMib * 1024 * 1024,
+  };
+}
+
+export function createRotatingFileSink(
+  options: LogFileOptions & {
+    readonly now?: () => Date;
+    readonly onFailure?: (error: unknown) => void;
+  },
+): RotatingFileSink {
+  const now = options.now ?? (() => new Date());
+  const path = join(options.directory, currentFileName);
+  mkdirSync(options.directory, { recursive: true, mode: 0o700 });
+  let descriptor: number | null = openSync(path, "a", 0o600);
+  let currentBytes = statSync(path).size;
+  let reportedFailure = false;
+
+  const prune = (): void => {
+    const archives = readdirSync(options.directory)
+      .filter((name) => archivePattern.test(name))
+      .sort();
+    let total = archives.reduce(
+      (sum, name) => sum + statSync(join(options.directory, name)).size,
+      0,
+    );
+    const archiveBudget = options.maxTotalBytes - options.maxFileBytes;
+    while (archives.length > options.maxFiles - 1 || total > archiveBudget) {
+      const oldest = archives.shift();
+      if (oldest === undefined) break;
+      const oldestPath = join(options.directory, oldest);
+      total -= statSync(oldestPath).size;
+      unlinkSync(oldestPath);
+    }
+  };
+
+  const rotate = (): void => {
+    if (descriptor !== null) closeSync(descriptor);
+    descriptor = null;
+    const stamp = now().toISOString().replace(/:/gu, "-");
+    let archive = join(options.directory, `grom-${stamp}.jsonl`);
+    for (let suffix = 1; ; suffix += 1) {
+      try {
+        statSync(archive);
+      } catch {
+        break;
+      }
+      archive = join(options.directory, `grom-${stamp}-${String(suffix)}.jsonl`);
+    }
+    renameSync(path, archive);
+    prune();
+    descriptor = openSync(path, "a", 0o600);
+    currentBytes = 0;
+  };
+
+  return {
+    write(line: string): void {
+      if (descriptor === null) return;
+      const payload = Buffer.from(`${line}\n`, "utf8");
+      try {
+        if (currentBytes > 0 && currentBytes + payload.byteLength > options.maxFileBytes) rotate();
+        for (let written = 0; written < payload.byteLength; ) {
+          written += writeSync(descriptor as number, payload, written);
+        }
+        currentBytes += payload.byteLength;
+      } catch (error) {
+        if (descriptor !== null) {
+          try {
+            closeSync(descriptor);
+          } catch {
+            // the descriptor is already unusable
+          }
+        }
+        descriptor = null;
+        if (!reportedFailure) {
+          reportedFailure = true;
+          options.onFailure?.(error);
+        }
+      }
+    },
+    close(): void {
+      if (descriptor === null) return;
+      closeSync(descriptor);
+      descriptor = null;
+    },
+  };
+}
+
+export function composeLogSinks(
+  sinks: readonly ((line: string) => void)[],
+): (line: string) => void {
+  return (line: string) => {
+    for (const sink of sinks) {
+      try {
+        sink(line);
+      } catch {
+        // a broken sink must never silence the others
+      }
+    }
+  };
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": "issue-specification.v2",
+  "state": "ready",
+  "goal": "Implement durable issue analysis.",
+  "non_goals": ["Do not deploy from the analysis workflow."],
+  "plan": ["Use the existing durable publication boundary."],
+  "acceptance": ["One canonical comment contains the analysis and specification."],
+  "validation": ["Run the affected processor tests."],
+  "risks": ["A redelivery could otherwise duplicate publication."],
+  "open_decisions": [],
+  "evidence_refs": ["src/live-issue-triage-processor.ts"]
+}

@@ -1,0 +1,495 @@
+import assert from "node:assert/strict";
+import { generateKeyPairSync } from "node:crypto";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { EngineExecutionError } from "./engines/contract.js";
+import { codedError } from "./github-run-status-comment.js";
+import {
+  claudeProvisioningFailure,
+  drainReviewProcessorPool,
+  loadServeConfiguration,
+  startGromServe,
+  workflowFailureState,
+} from "./serve.js";
+
+test("workflow failures report only the transition the store executed", () => {
+  const error = codedError("triage_outbox_not_claimed", "issue comment outbox was not claimed");
+  assert.deepEqual(
+    workflowFailureState(error, { state: "superseded", reasonCode: "target_ineligible" }),
+    { state: "superseded", reasonCode: "target_ineligible", terminal: true },
+  );
+  assert.deepEqual(
+    workflowFailureState(new EngineExecutionError("provider down", "provider_unavailable"), {
+      state: "degraded",
+      reasonCode: "provider_unavailable",
+    }),
+    { state: "degraded", reasonCode: "provider_unavailable", terminal: true },
+  );
+  assert.deepEqual(workflowFailureState(error, { state: "publishing", reasonCode: null }), {
+    state: "publishing",
+    reasonCode: "triage_outbox_not_claimed",
+    terminal: false,
+  });
+  assert.deepEqual(workflowFailureState(new Error("execution failed"), null), {
+    reasonCode: "internal_error",
+    terminal: false,
+  });
+  // A run completed by another processor keeps its own outcome when this handler catches an error.
+  assert.deepEqual(
+    workflowFailureState(codedError("publication_failed", "status post failed"), {
+      state: "completed",
+      reasonCode: null,
+    }),
+    { state: "completed", terminal: true },
+  );
+});
+
+test("review processor pool starts every durable lane before waiting for completion", async () => {
+  const started: number[] = [];
+  const releases = Array.from({ length: 2 }, () => Promise.withResolvers<void>());
+  const draining = drainReviewProcessorPool(
+    releases.map((release, index) => ({
+      async processPending() {
+        started.push(index);
+        await release.promise;
+      },
+    })),
+  );
+
+  await Promise.resolve();
+  assert.deepEqual(started, [0, 1]);
+  releases[0]?.resolve();
+  await Promise.resolve();
+  let completed = false;
+  void draining.then(() => {
+    completed = true;
+  });
+  await Promise.resolve();
+  assert.equal(completed, false);
+  releases[1]?.resolve();
+  await draining;
+});
+
+test("serve configuration is explicit and permits only loopback or container wildcard", () => {
+  const configuration = loadServeConfiguration({
+    GROM_DATABASE_PATH: "/tmp/grom.sqlite",
+    GROM_LISTEN_ADDRESS: "127.0.0.1:8787",
+    GROM_GITHUB_APP_ID: "4000001",
+    GROM_GITHUB_APP_PRIVATE_KEY_PATH: "/run/secrets/github-key.pem",
+    GROM_GITHUB_WEBHOOK_SECRET_PATH: "/run/secrets/github-webhook",
+    GROM_GITHUB_INSTALLATION_ID: "100000001",
+    GROM_GITHUB_REPOSITORY_ID: "200000001",
+    GROM_CODEX_IMAGE: `sha256:${"a".repeat(64)}`,
+    GROM_CODEX_HOME: "/run/secrets/codex-home",
+  });
+  assert.deepEqual(configuration, {
+    instanceId: "default",
+    databasePath: "/tmp/grom.sqlite",
+    listenHost: "127.0.0.1",
+    listenPort: 8787,
+    githubAppId: "4000001",
+    githubAppPrivateKeyPath: "/run/secrets/github-key.pem",
+    githubWebhookSecretPath: "/run/secrets/github-webhook",
+    githubInstallationId: "100000001",
+    githubRepositoryId: "200000001",
+    codexImage: `sha256:${"a".repeat(64)}`,
+    codexHomePath: "/run/secrets/codex-home",
+    logLevel: "info",
+  });
+  const withClaude = loadServeConfiguration({
+    GROM_DATABASE_PATH: "/tmp/grom.sqlite",
+    GROM_LISTEN_ADDRESS: "127.0.0.1:8787",
+    GROM_GITHUB_APP_ID: "4000001",
+    GROM_GITHUB_APP_PRIVATE_KEY_PATH: "/run/secrets/github-key.pem",
+    GROM_GITHUB_WEBHOOK_SECRET_PATH: "/run/secrets/github-webhook",
+    GROM_GITHUB_INSTALLATION_ID: "100000001",
+    GROM_GITHUB_REPOSITORY_ID: "200000001",
+    GROM_CODEX_IMAGE: `sha256:${"a".repeat(64)}`,
+    GROM_CODEX_HOME: "/run/secrets/codex-home",
+    GROM_CLAUDE_IMAGE: `sha256:${"b".repeat(64)}`,
+    GROM_CLAUDE_HOME: "/run/secrets/claude-home",
+  });
+  assert.equal(withClaude.claudeImage, `sha256:${"b".repeat(64)}`);
+  assert.equal(withClaude.claudeHomePath, "/run/secrets/claude-home");
+  const gatewayClaude = loadServeConfiguration({
+    GROM_DATABASE_PATH: "/tmp/grom.sqlite",
+    GROM_LISTEN_ADDRESS: "127.0.0.1:8787",
+    GROM_GITHUB_APP_ID: "4000001",
+    GROM_GITHUB_APP_PRIVATE_KEY_PATH: "/run/secrets/github-key.pem",
+    GROM_GITHUB_WEBHOOK_SECRET_PATH: "/run/secrets/github-webhook",
+    GROM_GITHUB_INSTALLATION_ID: "100000001",
+    GROM_GITHUB_REPOSITORY_ID: "200000001",
+    GROM_CODEX_IMAGE: `sha256:${"a".repeat(64)}`,
+    GROM_CODEX_HOME: "/run/secrets/codex-home",
+    GROM_CLAUDE_IMAGE: `sha256:${"b".repeat(64)}`,
+  });
+  assert.equal(gatewayClaude.claudeHomePath, undefined);
+  assert.equal(
+    claudeProvisioningFailure(gatewayClaude, "subscription", {}),
+    "Claude subscription credential requires GROM_CLAUDE_HOME",
+  );
+  assert.equal(
+    claudeProvisioningFailure(gatewayClaude, "gateway", {
+      ANTHROPIC_BASE_URL: "https://gateway.example",
+    }),
+    undefined,
+  );
+  assert.throws(
+    () =>
+      loadServeConfiguration({
+        ...process.env,
+        GROM_DATABASE_PATH: "/tmp/grom.sqlite",
+        GROM_LISTEN_ADDRESS: "192.0.2.1:8787",
+        GROM_GITHUB_APP_ID: "4000001",
+        GROM_GITHUB_APP_PRIVATE_KEY_PATH: "/key",
+        GROM_GITHUB_WEBHOOK_SECRET_PATH: "/secret",
+        GROM_GITHUB_INSTALLATION_ID: "100000001",
+        GROM_GITHUB_REPOSITORY_ID: "200000001",
+        GROM_CODEX_IMAGE: `sha256:${"a".repeat(64)}`,
+        GROM_CODEX_HOME: "/codex-home",
+      }),
+    /GROM_LISTEN_ADDRESS must use 127\.0\.0\.1.*0\.0\.0\.0/,
+  );
+});
+
+test("serve authenticates the installation before listening and closes cleanly", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-serve-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const privateKeyPath = join(directory, "github-key.pem");
+  const webhookSecretPath = join(directory, "github-webhook");
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  writeFileSync(privateKeyPath, privateKey.export({ type: "pkcs8", format: "pem" }));
+  writeFileSync(webhookSecretPath, "webhook-secret\n");
+  chmodSync(privateKeyPath, 0o600);
+  chmodSync(webhookSecretPath, 0o600);
+  let authenticationCalls = 0;
+
+  const running = await startGromServe(
+    {
+      databasePath: join(directory, "grom.sqlite"),
+      listenHost: "127.0.0.1",
+      listenPort: 0,
+      githubAppId: "4000001",
+      githubAppPrivateKeyPath: privateKeyPath,
+      githubWebhookSecretPath: webhookSecretPath,
+      githubInstallationId: "100000001",
+      githubRepositoryId: "200000001",
+      codexImage: `sha256:${"a".repeat(64)}`,
+      codexHomePath: directory,
+    },
+    {
+      fetch: async (input) => {
+        authenticationCalls += 1;
+        if (String(input) === "https://api.github.com/app") {
+          return new Response(JSON.stringify({ id: 4000001, slug: "grom-app" }), {
+            status: 200,
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            token: "installation-token",
+            expires_at: new Date(Date.now() + 60 * 60_000).toISOString(),
+          }),
+          { status: 201 },
+        );
+      },
+    },
+  );
+  t.after(() => running.close());
+
+  assert.equal(authenticationCalls, 2);
+  assert.match(running.url, /^http:\/\/127\.0\.0\.1:[1-9][0-9]*$/);
+  const health = await fetch(`${running.url}/healthz`);
+  assert.equal(health.status, 200);
+  await running.close();
+});
+
+test("serve persists its lifecycle log to the durable state directory", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-serve-log-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const privateKeyPath = join(directory, "github-key.pem");
+  const webhookSecretPath = join(directory, "github-webhook");
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  writeFileSync(privateKeyPath, privateKey.export({ type: "pkcs8", format: "pem" }));
+  writeFileSync(webhookSecretPath, "webhook-secret\n");
+  chmodSync(privateKeyPath, 0o600);
+  chmodSync(webhookSecretPath, 0o600);
+  const logDirectory = join(directory, "logs");
+
+  const running = await startGromServe(
+    {
+      databasePath: join(directory, "grom.sqlite"),
+      listenHost: "127.0.0.1",
+      listenPort: 0,
+      githubAppId: "4000001",
+      githubAppPrivateKeyPath: privateKeyPath,
+      githubWebhookSecretPath: webhookSecretPath,
+      githubInstallationId: "100000001",
+      githubRepositoryId: "200000001",
+      codexImage: `sha256:${"a".repeat(64)}`,
+      codexHomePath: directory,
+      logFile: {
+        directory: logDirectory,
+        maxFileBytes: 1024 * 1024,
+        maxFiles: 4,
+        maxTotalBytes: 4 * 1024 * 1024,
+      },
+    },
+    {
+      fetch: async (input) =>
+        String(input) === "https://api.github.com/app"
+          ? new Response(JSON.stringify({ id: 4000001, slug: "grom-app" }), { status: 200 })
+          : new Response(
+              JSON.stringify({
+                token: "installation-token",
+                expires_at: new Date(Date.now() + 60 * 60_000).toISOString(),
+              }),
+              { status: 201 },
+            ),
+    },
+  );
+  await running.close();
+
+  const records = readFileSync(join(logDirectory, "grom.jsonl"), "utf8")
+    .trimEnd()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { schema_version: string; event: string });
+  assert.deepEqual(
+    records.map(({ event }) => event),
+    ["server.start", "server.stop"],
+  );
+  assert.equal(records[0]?.schema_version, "grom-log.v7");
+});
+
+test("serve never requests the organization projects scope", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-serve-scope-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const privateKeyPath = join(directory, "github-key.pem");
+  const webhookSecretPath = join(directory, "github-webhook");
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  writeFileSync(privateKeyPath, privateKey.export({ type: "pkcs8", format: "pem" }));
+  writeFileSync(webhookSecretPath, "webhook-secret\n");
+  chmodSync(privateKeyPath, 0o600);
+  chmodSync(webhookSecretPath, 0o600);
+
+  const control = {
+    installationId: "100000001",
+    repositoryId: "200000001",
+    owner: "acme",
+    name: "service",
+  } as const;
+  const scopes: Array<Record<string, string> | undefined> = [];
+  const running = await startGromServe(
+    {
+      databasePath: join(directory, "grom.sqlite"),
+      listenHost: "127.0.0.1",
+      listenPort: 0,
+      githubAppId: "4000001",
+      githubAppPrivateKeyPath: privateKeyPath,
+      githubWebhookSecretPath: webhookSecretPath,
+      githubInstallationId: control.installationId,
+      githubRepositoryId: control.repositoryId,
+      githubRepositoryRegistry: { version: 1, repositories: [control] },
+      codexImage: `sha256:${"a".repeat(64)}`,
+      codexHomePath: directory,
+    },
+    {
+      fetch: async (input, init) => {
+        if (String(input) === "https://api.github.com/app") {
+          return new Response(JSON.stringify({ id: 4000001, slug: "grom-app" }), {
+            status: 200,
+          });
+        }
+        if (String(input).endsWith("/access_tokens")) {
+          const body = init?.body === undefined ? undefined : JSON.parse(String(init.body));
+          scopes.push(body?.permissions);
+        }
+        return new Response(
+          JSON.stringify({
+            token: "installation-token",
+            expires_at: new Date(Date.now() + 60 * 60_000).toISOString(),
+            permissions: { metadata: "read" },
+          }),
+          { status: 201 },
+        );
+      },
+    },
+  );
+  await running.close();
+
+  assert.ok(scopes.length > 0, "serve must request an installation token");
+  for (const permissions of scopes) {
+    assert.equal(permissions?.organization_projects, undefined);
+  }
+});
+
+test("serve rejects credential files readable by other users", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-serve-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const privateKeyPath = join(directory, "github-key.pem");
+  const webhookSecretPath = join(directory, "github-webhook");
+  writeFileSync(privateKeyPath, "invalid key");
+  writeFileSync(webhookSecretPath, "webhook-secret");
+  chmodSync(privateKeyPath, 0o644);
+  chmodSync(webhookSecretPath, 0o600);
+
+  await assert.rejects(
+    startGromServe(
+      {
+        databasePath: join(directory, "grom.sqlite"),
+        listenHost: "127.0.0.1",
+        listenPort: 0,
+        githubAppId: "4000001",
+        githubAppPrivateKeyPath: privateKeyPath,
+        githubWebhookSecretPath: webhookSecretPath,
+        githubInstallationId: "100000001",
+        githubRepositoryId: "200000001",
+        codexImage: `sha256:${"a".repeat(64)}`,
+        codexHomePath: directory,
+      },
+      { fetch: async () => new Response(null, { status: 500 }) },
+    ),
+    /must have mode 0600/,
+  );
+});
+
+// Startup cleanup deletes files under the snapshot parent. Losing credentials prevents startup,
+// while losing configuration can silently restore defaults.
+test("configured paths inside the snapshot parent are rejected by the serve configuration", () => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-serve-paths-"));
+  try {
+    mkdirSync(join(directory, "snapshots"), { mode: 0o700 });
+    const base = {
+      GROM_HOST_STATE_PATH: directory,
+      GROM_DATABASE_PATH: join(directory, "grom.sqlite"),
+      GROM_LISTEN_ADDRESS: "127.0.0.1:8787",
+      GROM_GITHUB_APP_ID: "4000001",
+      GROM_GITHUB_APP_PRIVATE_KEY_PATH: join(tmpdir(), "secrets", "github-key.pem"),
+      GROM_GITHUB_WEBHOOK_SECRET_PATH: join(tmpdir(), "secrets", "github-webhook"),
+      GROM_GITHUB_INSTALLATION_ID: "100000001",
+      GROM_GITHUB_REPOSITORY_ID: "200000001",
+      GROM_CODEX_IMAGE: `sha256:${"a".repeat(64)}`,
+      GROM_CODEX_HOME: join(directory, "codex-home"),
+    };
+    assert.doesNotThrow(() => loadServeConfiguration(base));
+    for (const name of [
+      "GROM_CONFIG_PATH",
+      "GROM_GITHUB_REPOSITORIES_PATH",
+      "GROM_GITHUB_APP_PRIVATE_KEY_PATH",
+      "GROM_GITHUB_WEBHOOK_SECRET_PATH",
+      "GROM_CLAUDE_GATEWAY_CA",
+    ]) {
+      assert.throws(
+        () => loadServeConfiguration({ ...base, [name]: join(directory, "snapshots", "secret") }),
+        new RegExp(`${name} must be outside the analysis snapshot parent`, "u"),
+        name,
+      );
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+// A file in place of snapshots causes ENOTDIR during cleanup and EEXIST during directory creation.
+// Log both errors separately and continue to listen.
+test("an unusable snapshot parent degrades the Claude probe instead of the start", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-serve-snapshots-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const privateKeyPath = join(directory, "github-key.pem");
+  const webhookSecretPath = join(directory, "github-webhook");
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  writeFileSync(privateKeyPath, privateKey.export({ type: "pkcs8", format: "pem" }));
+  writeFileSync(webhookSecretPath, "webhook-secret\n");
+  chmodSync(privateKeyPath, 0o600);
+  chmodSync(webhookSecretPath, 0o600);
+  const claudeHome = join(directory, "claude-home");
+  mkdirSync(claudeHome, { mode: 0o700 });
+  const configPath = join(directory, "grom.yaml");
+  writeFileSync(
+    configPath,
+    "version: 1\nengine:\n  providers:\n    claude:\n      enabled: true\n",
+  );
+  writeFileSync(join(directory, "snapshots"), "not a directory");
+  const logDirectory = join(directory, "logs");
+  const previousStatePath = process.env.GROM_HOST_STATE_PATH;
+  const previousConfigPath = process.env.GROM_CONFIG_PATH;
+  process.env.GROM_HOST_STATE_PATH = directory;
+  process.env.GROM_CONFIG_PATH = configPath;
+  t.after(() => {
+    if (previousStatePath === undefined) delete process.env.GROM_HOST_STATE_PATH;
+    else process.env.GROM_HOST_STATE_PATH = previousStatePath;
+    if (previousConfigPath === undefined) delete process.env.GROM_CONFIG_PATH;
+    else process.env.GROM_CONFIG_PATH = previousConfigPath;
+  });
+
+  const running = await startGromServe(
+    {
+      databasePath: join(directory, "grom.sqlite"),
+      listenHost: "127.0.0.1",
+      listenPort: 0,
+      githubAppId: "4000001",
+      githubAppPrivateKeyPath: privateKeyPath,
+      githubWebhookSecretPath: webhookSecretPath,
+      githubInstallationId: "100000001",
+      githubRepositoryId: "200000001",
+      codexImage: `sha256:${"a".repeat(64)}`,
+      codexHomePath: directory,
+      claudeImage: `sha256:${"b".repeat(64)}`,
+      claudeHomePath: claudeHome,
+      logFile: {
+        directory: logDirectory,
+        maxFileBytes: 1024 * 1024,
+        maxFiles: 4,
+        maxTotalBytes: 4 * 1024 * 1024,
+      },
+    },
+    {
+      fetch: async (input) =>
+        String(input) === "https://api.github.com/app"
+          ? new Response(JSON.stringify({ id: 4000001, slug: "grom-app" }), { status: 200 })
+          : new Response(
+              JSON.stringify({
+                token: "installation-token",
+                expires_at: new Date(Date.now() + 60 * 60_000).toISOString(),
+              }),
+              { status: 201 },
+            ),
+    },
+  );
+  const health = await fetch(`${running.url}/healthz`);
+  assert.equal(health.status, 200);
+  await running.close();
+
+  const records = readFileSync(join(logDirectory, "grom.jsonl"), "utf8")
+    .trimEnd()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { event: string; reasonCode?: string });
+  assert.deepEqual(
+    records.filter(({ reasonCode }) => reasonCode !== undefined).map((r) => r.reasonCode),
+    ["snapshot_sweep_failed", "snapshot_directory_unavailable"],
+  );
+  assert.deepEqual(
+    records.filter(({ event }) => event.startsWith("server.")).map(({ event }) => event),
+    ["server.start", "server.stop"],
+  );
+});
+
+test("Claude-only serve configuration does not require Codex env vars", () => {
+  const claudeOnly = loadServeConfiguration({
+    GROM_DATABASE_PATH: "/tmp/grom.sqlite",
+    GROM_LISTEN_ADDRESS: "127.0.0.1:8787",
+    GROM_GITHUB_APP_ID: "4000001",
+    GROM_GITHUB_APP_PRIVATE_KEY_PATH: "/run/secrets/github-key.pem",
+    GROM_GITHUB_WEBHOOK_SECRET_PATH: "/run/secrets/github-webhook",
+    GROM_GITHUB_INSTALLATION_ID: "100000001",
+    GROM_GITHUB_REPOSITORY_ID: "200000001",
+    GROM_CODEX_IMAGE: "",
+    GROM_CODEX_HOME: "",
+    GROM_CLAUDE_IMAGE: `sha256:${"b".repeat(64)}`,
+  });
+  assert.equal(claudeOnly.codexImage, undefined);
+  assert.equal(claudeOnly.codexHomePath, undefined);
+  assert.equal(claudeOnly.claudeImage, `sha256:${"b".repeat(64)}`);
+});

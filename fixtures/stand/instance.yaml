@@ -1,0 +1,59 @@
+version: 1
+
+output:
+  language: en
+  visualStyle: expressive
+  acknowledgementReaction: eyes
+
+review:
+  sections:
+    status: true
+    context: true
+  conversation:
+    includeIssueComments: true
+    includeReviewSummaries: true
+    includeReviewThreads: true
+    includeLinkedIssueComments: true
+  feedback:
+    includePriorThreads: true
+  budgets:
+    timeoutMs: 1800000
+    maxWeightedTokens: 320000
+    maxOutputBytes: 262144
+
+admission:
+  debounceMs: 30000
+  reviewDebounceMs: 30000
+  triageDebounceMs: 15000
+  maxDebounceMs: 120000
+  manualSettleMs: 2000
+  reviewTitleEdits: false
+  maxConcurrentRuns: 2
+  maxConcurrentRunsPerRepository: 2
+  maxModelAttempts: 2
+  maxRetryBackoffMs: 60000
+  filters: []
+  commandActors: []
+
+quota:
+  unreadable:
+    windowMs: 86400000
+    maxInvocationsPerRepository: 20
+    maxInvocationsPerInstance: 20
+
+engine:
+  routing:
+    mode: weighted
+    weights:
+      codex: 0
+      claude: 100
+  fallback:
+    enabled: false
+  providers:
+    claude:
+      enabled: true
+      credential: gateway
+      models:
+        review: claude-opus-5-5
+      effort:
+        review: high

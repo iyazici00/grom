@@ -1,0 +1,310 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:grom:schema:context-manifest:v4",
+  "title": "GROM ContextManifest v4",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "run_id",
+    "installation_id",
+    "repository",
+    "target",
+    "revision",
+    "policy",
+    "intent",
+    "change_inventory",
+    "sources",
+    "selection",
+    "conversation",
+    "omissions"
+  ],
+  "properties": {
+    "schema_version": { "const": "context-manifest.v4" },
+    "run_id": { "$ref": "#/$defs/id" },
+    "installation_id": { "$ref": "#/$defs/githubId" },
+    "repository": { "$ref": "#/$defs/repository" },
+    "target": { "$ref": "#/$defs/target" },
+    "revision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "base_sha", "head_sha", "merge_base_sha", "full_diff_source_id"],
+      "properties": {
+        "type": { "const": "pull_request" },
+        "base_sha": { "$ref": "#/$defs/gitObjectId" },
+        "head_sha": { "$ref": "#/$defs/gitObjectId" },
+        "merge_base_sha": { "$ref": "#/$defs/gitObjectId" },
+        "full_diff_source_id": { "$ref": "#/$defs/id" }
+      }
+    },
+    "policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["authoritative_base_sha", "policy_hash", "configuration_hash"],
+      "properties": {
+        "authoritative_base_sha": {
+          "$ref": "#/$defs/gitObjectId"
+        },
+        "policy_hash": { "$ref": "#/$defs/digest" },
+        "configuration_hash": { "$ref": "#/$defs/digest" }
+      }
+    },
+    "intent": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status", "source_ids"],
+          "properties": {
+            "status": { "const": "linked_issues" },
+            "source_ids": {
+              "type": "array",
+              "uniqueItems": true,
+              "minItems": 1,
+              "items": { "$ref": "#/$defs/id" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status", "source_id"],
+          "properties": {
+            "status": { "const": "pull_request_body" },
+            "source_id": { "$ref": "#/$defs/id" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status", "reason"],
+          "properties": {
+            "status": { "const": "missing" },
+            "reason": { "type": "string", "minLength": 1, "maxLength": 2000 }
+          }
+        }
+      ]
+    },
+    "change_inventory": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source_id", "count", "content_digest"],
+      "properties": {
+        "source_id": { "$ref": "#/$defs/id" },
+        "count": { "type": "integer", "minimum": 0 },
+        "content_digest": { "$ref": "#/$defs/digest" }
+      }
+    },
+    "sources": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/source" }
+    },
+    "selection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "metadata_source_id",
+        "linked_issue_source_ids",
+        "ci_source_ids",
+        "codeowners_source_ids",
+        "base_instruction_source_ids",
+        "prior_finding_source_ids",
+        "dependency_source_ids",
+        "related_code_source_ids",
+        "related_documentation_source_ids",
+        "conversation_source_ids",
+        "prior_artifact_source_ids",
+        "feedback_source_ids"
+      ],
+      "properties": {
+        "metadata_source_id": { "$ref": "#/$defs/id" },
+        "linked_issue_source_ids": { "$ref": "#/$defs/idList" },
+        "pull_request_body_source_id": {
+          "oneOf": [{ "$ref": "#/$defs/id" }, { "type": "null" }]
+        },
+        "mentioned_issue_source_ids": {
+          "$ref": "#/$defs/idList"
+        },
+        "ci_source_ids": { "$ref": "#/$defs/idList" },
+        "codeowners_source_ids": {
+          "$ref": "#/$defs/idList"
+        },
+        "base_instruction_source_ids": {
+          "$ref": "#/$defs/idList"
+        },
+        "prior_finding_source_ids": {
+          "$ref": "#/$defs/idList"
+        },
+        "dependency_source_ids": {
+          "$ref": "#/$defs/idList"
+        },
+        "related_code_source_ids": {
+          "$ref": "#/$defs/idList"
+        },
+        "related_documentation_source_ids": {
+          "$ref": "#/$defs/idList"
+        },
+        "conversation_source_ids": {
+          "$ref": "#/$defs/idList"
+        },
+        "repository_permission_source_ids": {
+          "$ref": "#/$defs/idList"
+        },
+        "prior_artifact_source_ids": {
+          "$ref": "#/$defs/idList"
+        },
+        "feedback_source_ids": {
+          "$ref": "#/$defs/idList"
+        },
+        "obligation_source_ids": {
+          "$ref": "#/$defs/idList"
+        }
+      }
+    },
+    "conversation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["items", "omitted_count", "truncated"],
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["source_id", "kind", "author_role", "created_at", "body"],
+            "properties": {
+              "source_id": { "$ref": "#/$defs/id" },
+              "kind": {
+                "enum": [
+                  "issue_comment",
+                  "review_summary",
+                  "inline_comment",
+                  "inline_reply",
+                  "linked_issue_comment",
+                  "prior_grom_artifact",
+                  "review_feedback"
+                ]
+              },
+              "author_role": {
+                "enum": ["grom", "author", "maintainer", "contributor", "other"]
+              },
+              "actor_id": { "$ref": "#/$defs/githubId" },
+              "actor_login": { "type": "string", "minLength": 1, "maxLength": 100 },
+              "authority_source_id": { "$ref": "#/$defs/id" },
+              "created_at": { "type": "string", "minLength": 1, "maxLength": 100 },
+              "body": { "type": "string" },
+              "reply_to_source_id": {
+                "$ref": "#/$defs/id"
+              }
+            }
+          }
+        },
+        "omitted_count": { "type": "integer", "minimum": 0 },
+        "truncated": { "type": "boolean" }
+      }
+    },
+    "omissions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["subject", "reason", "material"],
+        "properties": {
+          "subject": { "type": "string", "minLength": 1, "maxLength": 4096 },
+          "reason": { "type": "string", "minLength": 1, "maxLength": 2000 },
+          "material": { "type": "boolean" }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "id": { "type": "string", "minLength": 1, "maxLength": 200 },
+    "githubId": { "type": "string", "pattern": "^[1-9][0-9]*$" },
+    "gitObjectId": { "type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$" },
+    "digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "idList": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/id" }
+    },
+    "repository": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "owner", "name"],
+      "properties": {
+        "id": { "$ref": "#/$defs/githubId" },
+        "owner": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 }
+      }
+    },
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "number", "title", "body", "state", "draft", "base_ref", "head_ref"],
+      "properties": {
+        "type": { "const": "pull_request" },
+        "number": { "type": "integer", "minimum": 1 },
+        "title": { "type": "string", "minLength": 1 },
+        "body": { "type": "string" },
+        "state": { "enum": ["open", "closed", "merged"] },
+        "draft": { "type": "boolean" },
+        "base_ref": { "type": "string", "minLength": 1 },
+        "head_ref": { "type": "string", "minLength": 1 }
+      }
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "trust", "provenance", "content_digest"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "kind": {
+          "enum": [
+            "pull_request_metadata",
+            "base_revision",
+            "head_revision",
+            "merge_base",
+            "full_diff",
+            "changed_file_inventory",
+            "linked_issue",
+            "mentioned_issue",
+            "pull_request_body",
+            "ci",
+            "codeowners",
+            "base_instruction",
+            "prior_grom_finding",
+            "pull_request_conversation",
+            "linked_issue_conversation",
+            "repository_permission",
+            "prior_grom_artifact",
+            "review_feedback",
+            "dependency_version",
+            "related_code",
+            "related_documentation"
+          ]
+        },
+        "trust": { "enum": ["authoritative", "untrusted"] },
+        "actor_id": { "$ref": "#/$defs/githubId" },
+        "actor_login": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "repository": { "$ref": "#/$defs/repository" },
+        "permission": {
+          "enum": ["admin", "maintain", "write", "triage", "read", "none"]
+        },
+        "provenance": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["provider", "locator", "retrieved_at"],
+          "properties": {
+            "provider": {
+              "enum": ["github", "repository_snapshot", "grom_state", "package_manager", "tool"]
+            },
+            "locator": { "type": "string", "minLength": 1, "maxLength": 4096 },
+            "retrieved_at": { "type": "string", "minLength": 1, "maxLength": 100 }
+          }
+        },
+        "content_digest": { "$ref": "#/$defs/digest" }
+      }
+    }
+  }
+}

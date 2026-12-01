@@ -1,0 +1,61 @@
+FROM node:24-trixie-slim@sha256:54f84b4cf8432b21aaffd5d3ce8d41e12cea0d10d33c09d2f3c9879d49d6b446 AS build
+WORKDIR /opt/grom
+COPY package.json package-lock.json .npmrc ./
+RUN npm ci --no-audit --no-fund
+COPY tsconfig.json ./
+COPY src ./src
+RUN npm run build
+
+FROM build AS production-deps
+RUN npm prune --omit=dev --ignore-scripts --no-audit --no-fund
+
+FROM build AS runtime-payload
+RUN find dist -type f \( \
+      -name '*.test.js' -o -name '*.test.d.ts' -o \
+      -name '*test-helper.js' -o -name '*test-helper.d.ts' -o \
+      -name 'claude-auth-runner.*' -o -name 'claude-auth-status.*' -o \
+      -name 'claude-output-channel.*' -o -name 'claude-review-entry.*' -o \
+      -name 'claude-review-runner.*' -o \
+      -name 'fixture-engine.*' -o -name 'review-eval.*' \
+    \) -delete
+
+FROM build AS test
+RUN apt-get update && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/*
+COPY migrations ./migrations
+COPY schemas ./schemas
+COPY fixtures ./fixtures
+COPY scripts ./scripts
+COPY deploy ./deploy
+COPY docker ./docker
+COPY docs ./docs
+COPY .github/workflows/ci.yml ./.github/workflows/ci.yml
+COPY AGENTS.md CLAUDE.md CONSTITUTION.md biome.json .dockerignore ./
+COPY Dockerfile ./
+RUN npm test
+RUN npm run lint
+RUN npm run format:check
+
+FROM docker:29.1.3-cli@sha256:4fa0ee1f3a7e4354c4ea34558b6d4ee32859baf4973d4c8ccc8e7fe3dd730c04 AS docker-cli
+
+FROM node:24-trixie-slim@sha256:54f84b4cf8432b21aaffd5d3ce8d41e12cea0d10d33c09d2f3c9879d49d6b446
+LABEL org.opencontainers.image.title="GROM" org.opencontainers.image.version="0.16.0" org.opencontainers.image.source="https://github.com/onecraft-ai/grom" org.opencontainers.image.licenses="Apache-2.0"
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
+WORKDIR /opt/grom
+COPY --from=production-deps /opt/grom/package.json /opt/grom/package-lock.json /opt/grom/.npmrc ./
+COPY --from=production-deps /opt/grom/node_modules ./node_modules
+COPY --from=runtime-payload /opt/grom/dist ./dist
+COPY migrations ./migrations
+COPY schemas/context-manifest.v1.schema.json ./schemas/context-manifest.v1.schema.json
+COPY schemas/context-manifest.v4.schema.json ./schemas/context-manifest.v4.schema.json
+COPY schemas/finding-location.v1.schema.json ./schemas/finding-location.v1.schema.json
+COPY schemas/grom-config.v1.schema.json ./schemas/grom-config.v1.schema.json
+COPY schemas/grom-report.v1.schema.json ./schemas/grom-report.v1.schema.json
+COPY schemas/issue-analysis.v1.schema.json ./schemas/issue-analysis.v1.schema.json
+COPY schemas/issue-specification.v2.schema.json ./schemas/issue-specification.v2.schema.json
+COPY schemas/review.v5.schema.json ./schemas/review.v5.schema.json
+USER node
+ENTRYPOINT ["node", "dist/cli.js"]
+CMD ["serve"]

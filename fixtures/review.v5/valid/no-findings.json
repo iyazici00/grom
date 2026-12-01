@@ -1,0 +1,54 @@
+{
+  "schema_version": "review.v5",
+  "installation_id": "1",
+  "repository": {
+    "id": "2",
+    "owner": "acme",
+    "name": "service"
+  },
+  "pull_request": {
+    "number": 3
+  },
+  "run_id": "run-1",
+  "merge_base_sha": "cccccccccccccccccccccccccccccccccccccccc",
+  "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "policy_hash": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+  "configuration_hash": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+  "engine": {
+    "adapter": "fixture",
+    "adapter_version": "1",
+    "model": "fixture",
+    "credential_mode": "none"
+  },
+  "conclusion": "CLEAN",
+  "overview": {
+    "purpose": "Publish a deterministic review fixture.",
+    "changes": ["Exercise the model-owned Review contract."],
+    "files": [
+      {
+        "path": "src/publisher.ts",
+        "role": "Publishes the reviewed result."
+      }
+    ]
+  },
+  "summary": "No blockers found",
+  "risk": "none",
+  "coverage": {
+    "status": "complete",
+    "context_manifest_digest": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+    "inventory_digest": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+    "reviewed": {
+      "count": 0,
+      "digest": "sha256:5555555555555555555555555555555555555555555555555555555555555555"
+    },
+    "omitted": {
+      "count": 0,
+      "digest": "sha256:6666666666666666666666666666666666666666666666666666666666666666"
+    }
+  },
+  "checks": [],
+  "unverified_assumptions": [],
+  "human_review_needs": [],
+  "findings": []
+}

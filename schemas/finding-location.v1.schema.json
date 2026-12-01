@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:grom:schema:finding-location:v1",
+  "title": "GROM finding location v1",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "path", "side", "line"],
+      "properties": {
+        "type": { "const": "diff" },
+        "path": { "$ref": "#/$defs/path" },
+        "side": { "enum": ["LEFT", "RIGHT"] },
+        "line": { "type": "integer", "minimum": 1 }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "path", "line"],
+      "properties": {
+        "type": { "const": "file" },
+        "path": { "$ref": "#/$defs/path" },
+        "line": { "type": "integer", "minimum": 1 }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "field"],
+      "properties": {
+        "type": { "const": "pull_request" },
+        "field": {
+          "enum": ["title", "body", "metadata", "intent", "linked_issue", "state"]
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "rule"],
+      "properties": {
+        "type": { "const": "repository" },
+        "rule": { "type": "string", "minLength": 1, "maxLength": 500 }
+      }
+    }
+  ],
+  "$defs": {
+    "path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$)).+$"
+    }
+  }
+}

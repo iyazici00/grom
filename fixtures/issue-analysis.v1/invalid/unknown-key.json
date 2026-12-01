@@ -1,0 +1,11 @@
+{
+  "schema_version": "issue-analysis.v1",
+  "disposition": "no_action",
+  "title": "No action",
+  "summary": "Nothing to change.",
+  "direction": [],
+  "evidence_refs": [],
+  "unknowns": [],
+  "metadata": { "labels": [] },
+  "unexpected": true
+}

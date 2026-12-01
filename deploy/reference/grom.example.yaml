@@ -1,0 +1,58 @@
+version: 1
+
+engine:
+  routing:
+    mode: weighted
+    weights: { codex: 50, claude: 50 }
+    sticky:
+      # Keep each PR/issue pinned to the provider that handled its first run.
+      enabled: true
+      # Rebind to another weighted provider if the pinned one is disabled or out of quota.
+      rebindWhenUnavailable: true
+  fallback:
+    enabled: true
+  providers:
+    codex:
+      enabled: true
+      models:
+        triage: gpt-6.2-sol
+        specification: gpt-6.2-sol
+        review: gpt-6.2-sol
+      effort:
+        triage: high
+        specification: high
+        review: high
+    claude:
+      enabled: true
+      credential: gateway
+      models:
+        triage: claude-opus-5-5
+        specification: claude-opus-5-5
+        review: claude-opus-5-5
+      effort:
+        triage: high
+        specification: high
+        review: high
+
+review:
+  # Run two independent passes on the same change and merge findings mechanically.
+  passes: 2
+  publicationMode: shadow
+
+output:
+  language: en
+  visualStyle: expressive
+  acknowledgementReaction: eyes
+
+admission:
+  maxConcurrentRuns: 2
+  maxConcurrentRunsPerRepository: 2
+  maxModelAttempts: 2
+  # Optional trusted bot logins allowed to trigger /grom review or /grom triage (`login[bot]#id`).
+  commandActors: []
+
+quota:
+  unreadable:
+    windowMs: 86400000
+    maxInvocationsPerRepository: 200
+    maxInvocationsPerInstance: 200

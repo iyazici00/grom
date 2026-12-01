@@ -1,0 +1,6 @@
+version: 1
+
+instructions:
+  roots:
+    - CONSTITUTION.md
+    - docs/product/review-invariants.md

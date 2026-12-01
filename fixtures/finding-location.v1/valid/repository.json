@@ -1,0 +1,4 @@
+{
+  "type": "repository",
+  "rule": ".grom/grom.yaml: review.requires_ci"
+}

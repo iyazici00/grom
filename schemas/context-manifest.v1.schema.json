@@ -1,0 +1,264 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:grom:schema:context-manifest:v1",
+  "title": "GROM ContextManifest v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "run_id",
+    "installation_id",
+    "repository",
+    "target",
+    "revision",
+    "policy",
+    "intent",
+    "changed_files",
+    "sources",
+    "selection",
+    "omissions"
+  ],
+  "properties": {
+    "schema_version": { "const": "context-manifest.v1" },
+    "run_id": { "$ref": "#/$defs/id" },
+    "installation_id": { "$ref": "#/$defs/githubId" },
+    "repository": { "$ref": "#/$defs/repository" },
+    "target": { "$ref": "#/$defs/target" },
+    "revision": { "$ref": "#/$defs/revision" },
+    "policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["authoritative_base_sha", "policy_hash", "configuration_hash"],
+      "properties": {
+        "authoritative_base_sha": { "$ref": "#/$defs/gitObjectId" },
+        "policy_hash": { "$ref": "#/$defs/digest" },
+        "configuration_hash": { "$ref": "#/$defs/digest" }
+      }
+    },
+    "intent": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status", "source_id"],
+          "properties": {
+            "status": { "const": "linked_issue" },
+            "source_id": { "$ref": "#/$defs/id" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status", "source_id"],
+          "properties": {
+            "status": { "const": "pull_request_body" },
+            "source_id": { "$ref": "#/$defs/id" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status", "reason"],
+          "properties": {
+            "status": { "const": "missing" },
+            "reason": { "type": "string", "minLength": 1, "maxLength": 2000 }
+          }
+        }
+      ]
+    },
+    "changed_files": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "status", "additions", "deletions", "source_id"],
+        "properties": {
+          "path": { "$ref": "#/$defs/path" },
+          "previous_path": { "$ref": "#/$defs/path" },
+          "status": { "enum": ["added", "modified", "removed", "renamed", "copied"] },
+          "additions": { "type": "integer", "minimum": 0 },
+          "deletions": { "type": "integer", "minimum": 0 },
+          "source_id": { "$ref": "#/$defs/id" }
+        }
+      }
+    },
+    "sources": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/source" }
+    },
+    "selection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "metadata_source_id",
+        "ci_source_ids",
+        "codeowners_source_ids",
+        "base_instruction_source_ids",
+        "prior_finding_source_ids",
+        "dependency_source_ids",
+        "related_code_source_ids",
+        "related_documentation_source_ids"
+      ],
+      "properties": {
+        "metadata_source_id": { "$ref": "#/$defs/id" },
+        "linked_issue_source_id": {
+          "oneOf": [{ "$ref": "#/$defs/id" }, { "type": "null" }]
+        },
+        "pull_request_body_source_id": {
+          "oneOf": [{ "$ref": "#/$defs/id" }, { "type": "null" }]
+        },
+        "ci_source_ids": { "$ref": "#/$defs/idList" },
+        "codeowners_source_ids": { "$ref": "#/$defs/idList" },
+        "base_instruction_source_ids": { "$ref": "#/$defs/idList" },
+        "prior_finding_source_ids": { "$ref": "#/$defs/idList" },
+        "dependency_source_ids": { "$ref": "#/$defs/idList" },
+        "related_code_source_ids": { "$ref": "#/$defs/idList" },
+        "related_documentation_source_ids": { "$ref": "#/$defs/idList" }
+      }
+    },
+    "omissions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["subject", "reason", "material"],
+        "properties": {
+          "subject": { "type": "string", "minLength": 1, "maxLength": 4096 },
+          "reason": { "type": "string", "minLength": 1, "maxLength": 2000 },
+          "material": { "type": "boolean" }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "id": { "type": "string", "minLength": 1, "maxLength": 200 },
+    "githubId": { "type": "string", "pattern": "^[1-9][0-9]*$" },
+    "gitObjectId": { "type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$" },
+    "digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$)).+$"
+    },
+    "idList": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/id" }
+    },
+    "repository": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "owner", "name"],
+      "properties": {
+        "id": { "$ref": "#/$defs/githubId" },
+        "owner": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 }
+      }
+    },
+    "target": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "number", "title", "body", "state", "labels"],
+          "properties": {
+            "type": { "const": "issue" },
+            "number": { "type": "integer", "minimum": 1 },
+            "title": { "type": "string", "minLength": 1 },
+            "body": { "type": "string" },
+            "state": { "enum": ["open", "closed"] },
+            "labels": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "number", "title", "body", "state", "draft", "base_ref", "head_ref"],
+          "properties": {
+            "type": { "const": "pull_request" },
+            "number": { "type": "integer", "minimum": 1 },
+            "title": { "type": "string", "minLength": 1 },
+            "body": { "type": "string" },
+            "state": { "enum": ["open", "closed", "merged"] },
+            "draft": { "type": "boolean" },
+            "base_ref": { "type": "string", "minLength": 1 },
+            "head_ref": { "type": "string", "minLength": 1 }
+          }
+        }
+      ]
+    },
+    "revision": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "base_sha"],
+          "properties": {
+            "type": { "const": "issue" },
+            "base_sha": { "$ref": "#/$defs/gitObjectId" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "base_sha", "head_sha", "merge_base_sha", "full_diff_source_id"],
+          "properties": {
+            "type": { "const": "pull_request" },
+            "base_sha": { "$ref": "#/$defs/gitObjectId" },
+            "head_sha": { "$ref": "#/$defs/gitObjectId" },
+            "merge_base_sha": { "$ref": "#/$defs/gitObjectId" },
+            "full_diff_source_id": { "$ref": "#/$defs/id" }
+          }
+        }
+      ]
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "trust", "provenance", "content_digest"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "kind": {
+          "enum": [
+            "issue_metadata",
+            "pull_request_metadata",
+            "base_revision",
+            "head_revision",
+            "merge_base",
+            "full_diff",
+            "changed_file",
+            "linked_issue",
+            "pull_request_body",
+            "ci",
+            "codeowners",
+            "base_instruction",
+            "prior_grom_finding",
+            "dependency_version",
+            "related_code",
+            "related_documentation"
+          ]
+        },
+        "trust": { "enum": ["authoritative", "untrusted"] },
+        "provenance": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["provider", "locator", "retrieved_at"],
+          "properties": {
+            "provider": {
+              "enum": ["github", "repository_snapshot", "grom_state", "package_manager", "tool"]
+            },
+            "locator": { "type": "string", "minLength": 1, "maxLength": 4096 },
+            "retrieved_at": { "type": "string", "minLength": 1, "maxLength": 100 }
+          }
+        },
+        "content_digest": { "$ref": "#/$defs/digest" }
+      }
+    }
+  }
+}

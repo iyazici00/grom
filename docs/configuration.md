@@ -1,0 +1,103 @@
+# Configuration Reference
+
+GROM resolves configuration by merging three layers in order of authority:
+
+1. **Built-in defaults** (`src/grom-config.ts`)
+2. **Instance configuration** (`GROM_CONFIG_PATH`, owned by the self-hosting operator)
+3. **Repository configuration** (`.grom/grom.yaml` read strictly from the **exact base SHA** of the PR or default branch for issues)
+
+## Precedence & Security Rules
+
+Repository config **can only narrow** operator limits—it can never expand compute, grant actor privileges, change model IDs/effort, or re-enable a disabled provider or workflow.
+
+| Setting | Default | Repository Override Rule |
+| --- | --- | --- |
+| `engine.routing.mode` | `fixed` | Can narrow `weighted` → `fixed`; cannot expand `fixed` → `weighted` |
+| `engine.routing.provider` | `codex` | Cannot override `fixed` instance provider |
+| `engine.routing.weights` | `{ codex: 100, claude: 0 }` | `min(instance, repository)` per provider |
+| `engine.routing.sticky.*` | `enabled: true`, `rebindWhenUnavailable: true` | Repository can disable (`false`), never re-enable |
+| `engine.fallback.enabled` | `false` | Repository can disable (`false`), never enable |
+| `engine.providers.*.enabled` | `codex: true`, `claude: false` | Repository can disable (`false`), never enable |
+| `engine.providers.*.models/effort` | `gpt-6.2-sol` / `claude-opus-5-5`, `high` | Instance-only (cannot be overridden by repository) |
+| `engine.providers.claude.credential` | `subscription` | Instance-only (`subscription` or `gateway`) |
+| `output.language` | `en` | `en`, `ru`, or `auto` (per-subject Cyrillic/Latin detection) |
+| `output.visualStyle` | `expressive` | `plain`, `restrained`, or `expressive` |
+| `output.acknowledgementReaction` | `eyes` | Instance or repository can set `none` |
+| `review.enabled` / `triage.enabled` | `true` | Either side setting `false` disables the workflow |
+| `review.publicationMode` | `shadow` | `shadow` (`COMMENT`) or `enforce` (`APPROVE` / `REQUEST_CHANGES`) |
+| `review.failureCheckConclusion` | `neutral` | Instance-only (`neutral`, `failure`, `action_required`) |
+| `review.sections.*` | `status: true`, `context: true`, `delta: true` | Either side setting `false` hides the section |
+| `review.passes` | `1` (max `4`) | `min(instance, repository)` |
+| `review.budgets.*` | `1800000ms`, `1000000` tokens, `262144` B | `min(instance, repository)` |
+| `instructions.roots` | `[]` | Union of instance and repository lists (max 32 items) |
+| `admission.debounceMs` / `*DebounceMs` | `30000ms` review, `15000ms` triage | `max(instance, repository)` |
+| `admission.maxConcurrentRuns*` | `2` instance, `2` per repo | `min(instance, repository)` (1–10) |
+| `admission.maxModelAttempts` | `1` (max `3`) | `min(instance, repository)` |
+| `admission.commandActors` | `[]` | Instance-only (`login[bot]#id`) |
+| `admission.filters` | `[]` | Concatenation of instance + repository filters |
+| `quota.unreadable.*` | `86400000ms`, `12` repo / `12` instance | Window `max`, caps `min` |
+
+## Repository `.grom/grom.yaml` Examples
+
+### Minimal Enablement & `enforce` Mode
+
+```yaml
+version: 1
+
+review:
+  publicationMode: enforce
+
+instructions:
+  roots:
+    - ARCHITECTURE.md
+    - docs/security-policy.md
+```
+
+### Disable Only Issue Triage or Only PR Review
+
+```yaml
+version: 1
+
+triage:
+  enabled: false # Keep PR review enabled while disabling issue triage
+```
+
+### Custom Admission Filters (Skip Dependabot or WIP Drafts)
+
+```yaml
+version: 1
+
+admission:
+  filters:
+    - id: skip-bots
+      reason: Automated dependency bumps are reviewed separately
+      authorTypes: ["Bot"]
+      headRefs: ["dependabot/**"]
+```
+
+## Publication Mode & GitHub Check Conclusion Matrix
+
+| Finding State / Run Outcome | `publicationMode: shadow` (default) | `publicationMode: enforce` | Check `grom/review` Conclusion |
+| --- | --- | --- | --- |
+| `CLEAN` (0 findings) | `COMMENT` | `APPROVE` | `success` |
+| `NO_BLOCKERS` (informational only) | `COMMENT` | `APPROVE` | `success` |
+| `CHANGES_SUGGESTED` (suggested fixes) | `COMMENT` | `APPROVE` | `neutral` |
+| `CHANGES_REQUIRED` (required fixes) | `COMMENT` | `REQUEST_CHANGES` | `action_required` |
+| `INSUFFICIENT_EVIDENCE` | `COMMENT` | `REQUEST_CHANGES` | `failure` |
+| Technical failure / degraded | Status comment | Status comment | `failureCheckConclusion` (default `neutral`) |
+
+When using `enforce` mode, enable GitHub's `dismiss_stale_reviews_on_push` branch ruleset setting and require `grom/review` so outdated approvals never linger after new commits.
+
+## Authoritative Instruction Manifest
+
+In addition to `instructions.roots`, GROM automatically loads the following exact-base files if present:
+- Root `AGENTS.md`, `CLAUDE.md`, `README.md`, `CONTRIBUTING.md`
+- Any scoped nested `AGENTS.md` along directories touched by changed files in the PR
+
+All instruction paths must resolve inside the exact-base snapshot; URLs and `..` path traversal are rejected.
+
+## Schema Compatibility Policy
+
+- Configuration files are validated strictly against [`schemas/grom-config.v1.schema.json`](../schemas/grom-config.v1.schema.json) (`additionalProperties: false`).
+- Adding an optional key happens only in a new release; **never** add new config keys to `.grom/grom.yaml` before upgrading the coordinator image, or startup `validate` / exact-base parsing will reject the unknown key.
+- Breaking changes increment `version` and introduce a new schema file (`grom-config.v<N>.schema.json`).

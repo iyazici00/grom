@@ -1,0 +1,679 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  GromConfigError,
+  parseGromConfig,
+  resolveGromConfig,
+  resolveOutputLanguage,
+} from "./grom-config.js";
+
+test("configuration defaults are safe and review is unconditionally agentic", () => {
+  const instance = parseGromConfig("version: 1\n");
+  const repository = parseGromConfig("version: 1\noutput:\n  language: ru\n");
+  const resolved = resolveGromConfig(instance, repository);
+  assert.equal(resolved.config.output.language, "ru");
+  assert.equal(resolved.config.output.visualStyle, "expressive");
+  assert.equal(resolved.config.output.acknowledgementReaction, "eyes");
+  assert.equal(resolved.config.admission.maxConcurrentRuns, 2);
+  assert.equal(resolved.config.admission.maxConcurrentRunsPerRepository, 2);
+  assert.equal(resolved.config.quota.unreadable.maxInvocationsPerRepository, 12);
+  assert.equal(resolved.config.quota.unreadable.maxInvocationsPerInstance, 12);
+  assert.deepEqual(resolved.config.review.sections, {
+    status: true,
+    context: true,
+    delta: true,
+  });
+  assert.equal("context" in resolved.config.review, false);
+  assert.equal("tools" in resolved.config.review, false);
+  assert.deepEqual(resolved.config.review.conversation, {
+    includeIssueComments: true,
+    includeReviewSummaries: true,
+    includeReviewThreads: true,
+    includeLinkedIssueComments: true,
+  });
+  assert.deepEqual(resolved.config.review.feedback, {
+    includePriorThreads: true,
+  });
+  assert.deepEqual(resolved.config.triage.budgets, {
+    deep: {
+      timeoutMs: 1_800_000,
+      maxWeightedTokens: 512_000,
+      maxOutputBytes: 131_072,
+    },
+  });
+  assert.match(resolved.digest, /^sha256:[0-9a-f]{64}$/);
+});
+
+test("engine defaults to fixed Codex and repository routing only narrows instance policy", () => {
+  const defaults = resolveGromConfig(parseGromConfig("version: 1\n"), undefined).config.engine;
+  assert.equal(defaults.routing.mode, "fixed");
+  assert.equal(defaults.routing.provider, "codex");
+  assert.deepEqual(defaults.routing.weights, { codex: 100, claude: 0 });
+  assert.equal(defaults.providers.codex.enabled, true);
+  assert.equal(defaults.providers.claude.enabled, false);
+  assert.equal(defaults.fallback.enabled, false);
+
+  const instance = parseGromConfig(`version: 1
+engine:
+  routing:
+    mode: weighted
+    weights: { codex: 50, claude: 50 }
+  providers:
+    claude:
+      enabled: true
+`);
+  const repository = parseGromConfig(`version: 1
+engine:
+  routing:
+    mode: fixed
+    provider: claude
+    weights: { codex: 0, claude: 50 }
+`);
+  const resolved = resolveGromConfig(instance, repository).config.engine;
+  assert.deepEqual(resolved.routing, {
+    mode: "fixed",
+    provider: "claude",
+    weights: { codex: 0, claude: 50 },
+    sticky: { enabled: true, rebindWhenUnavailable: true },
+  });
+  assert.equal(resolved.providers.claude.models.review, "claude-opus-5-5");
+  assert.equal(resolved.providers.codex.models.review, "gpt-6.2-sol");
+  assert.equal(resolved.providers.claude.effort.review, "high");
+});
+
+test("provider stickiness can be disabled by the instance or opted out of by the reviewed project", () => {
+  const sticky = (yaml: string, repository?: string) =>
+    resolveGromConfig(
+      parseGromConfig(yaml),
+      repository === undefined ? undefined : parseGromConfig(repository),
+    ).config.engine.routing.sticky;
+  assert.deepEqual(sticky("version: 1\n"), { enabled: true, rebindWhenUnavailable: true });
+  assert.deepEqual(
+    sticky(`version: 1
+engine:
+  routing:
+    sticky:
+      enabled: false
+      rebindWhenUnavailable: false
+`),
+    { enabled: false, rebindWhenUnavailable: false },
+  );
+  // A reviewed project can opt out of stickiness. Enabling it requires instance configuration.
+  assert.deepEqual(
+    sticky(
+      `version: 1
+engine:
+  routing:
+    sticky:
+      enabled: false
+`,
+      `version: 1
+engine:
+  routing:
+    sticky:
+      enabled: true
+`,
+    ),
+    { enabled: false, rebindWhenUnavailable: true },
+  );
+  assert.deepEqual(
+    sticky(
+      "version: 1\n",
+      `version: 1
+engine:
+  routing:
+    sticky:
+      enabled: false
+      rebindWhenUnavailable: false
+`,
+    ),
+    { enabled: false, rebindWhenUnavailable: false },
+  );
+});
+
+test("repository cannot change provider models or enable an invalid fallback", () => {
+  const instance = parseGromConfig(`version: 1
+engine:
+  providers:
+    claude:
+      enabled: true
+`);
+  assert.throws(
+    () =>
+      resolveGromConfig(
+        instance,
+        parseGromConfig(`version: 1
+engine:
+  providers:
+    claude:
+      models:
+        specification: claude-other
+`),
+      ),
+    (error: unknown) =>
+      error instanceof GromConfigError &&
+      /repository model cannot override instance/.test(error.message),
+  );
+  assert.throws(
+    () =>
+      resolveGromConfig(
+        parseGromConfig(`version: 1
+engine:
+  fallback:
+    enabled: true
+    provider: claude
+`),
+        undefined,
+      ),
+    (error: unknown) =>
+      error instanceof GromConfigError && /fallback provider is invalid/.test(error.message),
+  );
+});
+
+test("optional review metadata sections are monotonic", () => {
+  const instance = parseGromConfig(`version: 1
+review:
+  sections:
+    status: false
+    context: true
+    delta: true
+`);
+  const repository = parseGromConfig(`version: 1
+review:
+  sections:
+    status: true
+    delta: false
+`);
+
+  const resolved = resolveGromConfig(instance, repository).config;
+  assert.deepEqual(resolved.review.sections, {
+    status: false,
+    context: true,
+    delta: false,
+  });
+});
+
+test("the run delta section is disabled by either side alone", () => {
+  const byInstance = resolveGromConfig(
+    parseGromConfig("version: 1\nreview:\n  sections:\n    delta: false\n"),
+    undefined,
+  ).config;
+  const byRepository = resolveGromConfig(
+    undefined,
+    parseGromConfig("version: 1\nreview:\n  sections:\n    delta: false\n"),
+  ).config;
+
+  assert.equal(byInstance.review.sections.delta, false);
+  assert.equal(byRepository.review.sections.delta, false);
+  assert.equal(byInstance.review.sections.status, true);
+});
+
+test("review and triage are on by default and either side alone switches one of them off", () => {
+  const defaults = resolveGromConfig(undefined, undefined).config;
+  const byRepository = resolveGromConfig(
+    undefined,
+    parseGromConfig("version: 1\nreview:\n  enabled: false\n"),
+  ).config;
+  const byInstance = resolveGromConfig(
+    parseGromConfig("version: 1\ntriage:\n  enabled: false\n"),
+    parseGromConfig("version: 1\ntriage:\n  enabled: true\n"),
+  ).config;
+
+  assert.deepEqual([defaults.review.enabled, defaults.triage.enabled], [true, true]);
+  assert.deepEqual([byRepository.review.enabled, byRepository.triage.enabled], [false, true]);
+  // The instance's opt-out takes precedence over repository configuration.
+  assert.deepEqual([byInstance.review.enabled, byInstance.triage.enabled], [true, false]);
+});
+
+test("plain output leaves acknowledgement reaction independently configurable", () => {
+  const resolved = resolveGromConfig(
+    undefined,
+    parseGromConfig(`version: 1
+output:
+  visualStyle: plain
+  acknowledgementReaction: eyes
+`),
+  );
+
+  assert.equal(resolved.config.output.acknowledgementReaction, "eyes");
+
+  const disabled = resolveGromConfig(
+    undefined,
+    parseGromConfig(`version: 1
+output:
+  visualStyle: expressive
+  acknowledgementReaction: none
+`),
+  );
+  assert.equal(disabled.config.output.acknowledgementReaction, "none");
+});
+
+test("repository can disable but cannot re-enable an instance acknowledgement opt-out", () => {
+  const disabled = parseGromConfig(`version: 1
+output:
+  acknowledgementReaction: none
+`);
+  const enabled = parseGromConfig(`version: 1
+output:
+  acknowledgementReaction: eyes
+`);
+  assert.equal(resolveGromConfig(disabled, enabled).config.output.acknowledgementReaction, "none");
+  assert.equal(resolveGromConfig(enabled, disabled).config.output.acknowledgementReaction, "none");
+});
+
+test("instance selects review budgets and repository can only narrow them", () => {
+  const instance = parseGromConfig(`version: 1
+review:
+  budgets:
+    timeoutMs: 1200000
+    maxWeightedTokens: 300000
+    maxOutputBytes: 524288
+`);
+  const repository = parseGromConfig(`version: 1
+review:
+  budgets:
+    timeoutMs: 1500000
+    maxWeightedTokens: 200000
+    maxOutputBytes: 1048576
+`);
+
+  const resolved = resolveGromConfig(instance, repository);
+  assert.deepEqual(resolved.config.review.budgets, {
+    timeoutMs: 1_200_000,
+    maxWeightedTokens: 200_000,
+    maxOutputBytes: 524_288,
+  });
+});
+
+test("repository feedback policy can disable prior context", () => {
+  const instance = parseGromConfig(`version: 1
+review:
+  feedback:
+    includePriorThreads: true
+`);
+  const repository = parseGromConfig(`version: 1
+review:
+  feedback:
+    includePriorThreads: false
+`);
+
+  assert.deepEqual(resolveGromConfig(instance, repository).config.review.feedback, {
+    includePriorThreads: false,
+  });
+});
+
+test("repository conversation policy can disable sources", () => {
+  const instance = parseGromConfig(`version: 1
+review:
+  conversation:
+    includeIssueComments: true
+    includeReviewSummaries: false
+`);
+  const repository = parseGromConfig(`version: 1
+review:
+  conversation:
+    includeIssueComments: false
+    includeReviewSummaries: true
+`);
+
+  assert.deepEqual(resolveGromConfig(instance, repository).config.review.conversation, {
+    includeIssueComments: false,
+    includeReviewSummaries: false,
+    includeReviewThreads: true,
+    includeLinkedIssueComments: true,
+  });
+});
+
+test("exact-base policy roots combine", () => {
+  const instance = parseGromConfig(`version: 1
+instructions:
+  roots: [INSTANCE.md]
+`);
+  const repository = parseGromConfig(`version: 1
+instructions:
+  roots: [CONSTITUTION.md, docs/product/review-invariants.md]
+`);
+  assert.deepEqual(resolveGromConfig(instance, repository).config.instructions, {
+    roots: ["INSTANCE.md", "CONSTITUTION.md", "docs/product/review-invariants.md"],
+  });
+});
+
+test("instance memory sets the supported concurrency ceiling", () => {
+  const instance = parseGromConfig(`version: 1
+admission:
+  maxConcurrentRuns: 10
+  maxConcurrentRunsPerRepository: 10
+`);
+  const resolved = resolveGromConfig(instance, undefined).config;
+  assert.equal(resolved.admission.maxConcurrentRuns, 10);
+  assert.equal(resolved.admission.maxConcurrentRunsPerRepository, 10);
+  // Ten is the upper bound for this configuration shape. Beyond that point, container memory is the
+  // practical constraint.
+  assert.throws(
+    () => parseGromConfig("version: 1\nadmission:\n  maxConcurrentRuns: 11\n"),
+    /maxConcurrentRuns/u,
+  );
+});
+
+test("repository policy can only tighten concurrency, debounce, and filters", () => {
+  const instance = parseGromConfig(`version: 1
+admission:
+  debounceMs: 30000
+  maxDebounceMs: 120000
+  maxConcurrentRuns: 1
+  filters:
+    - id: instance
+      reason: operator policy
+      labels: [blocked]
+`);
+  const repository = parseGromConfig(`version: 1
+admission:
+  debounceMs: 1000
+  reviewDebounceMs: 45000
+  maxDebounceMs: 180000
+  reviewTitleEdits: true
+  maxConcurrentRuns: 2
+  filters:
+    - id: repository
+      reason: repository policy
+      labels: [draft]
+`);
+
+  const resolved = resolveGromConfig(instance, repository).config;
+  assert.equal(resolved.admission.debounceMs, 30_000);
+  assert.equal(resolved.admission.reviewDebounceMs, 45_000);
+  assert.equal(resolved.admission.triageDebounceMs, 30_000);
+  assert.equal(resolved.admission.maxDebounceMs, 180_000);
+  assert.equal(resolved.admission.reviewTitleEdits, true);
+  assert.equal(resolved.admission.maxConcurrentRuns, 1);
+  assert.deepEqual(
+    resolved.admission.filters.map(({ id }) => id),
+    ["instance", "repository"],
+  );
+});
+
+test("retired legacy fields are rejected", () => {
+  assert.throws(
+    () => parseGromConfig("version: 1\nreview:\n  severityThreshold: high\n"),
+    GromConfigError,
+  );
+  assert.throws(
+    () =>
+      parseGromConfig(
+        "version: 1\nreview:\n  feedback:\n    suppressAuthorizedFalsePositives: true\n",
+      ),
+    GromConfigError,
+  );
+});
+
+test("bounded model attempts are configurable and default to a single attempt", () => {
+  const defaults = resolveGromConfig(undefined, undefined).config;
+  assert.equal(defaults.admission.maxModelAttempts, 1);
+  assert.equal(defaults.admission.maxRetryBackoffMs, 1_000);
+
+  const instance = parseGromConfig(`version: 1
+admission:
+  maxModelAttempts: 3
+  maxRetryBackoffMs: 60000
+`);
+  const resolved = resolveGromConfig(instance, undefined).config;
+  assert.equal(resolved.admission.maxModelAttempts, 3);
+  assert.equal(resolved.admission.maxRetryBackoffMs, 60_000);
+
+  const repository = parseGromConfig(`version: 1
+admission:
+  maxModelAttempts: 2
+`);
+  assert.equal(
+    resolveGromConfig(instance, repository).config.admission.maxModelAttempts,
+    2,
+    "a repository may only narrow the instance attempt budget",
+  );
+  const widening = parseGromConfig(`version: 1
+admission:
+  maxModelAttempts: 3
+`);
+  assert.equal(
+    resolveGromConfig(parseGromConfig("version: 1\nadmission:\n  maxModelAttempts: 2\n"), widening)
+      .config.admission.maxModelAttempts,
+    2,
+  );
+});
+
+test("model attempt budget stays inside its product bounds", () => {
+  assert.throws(
+    () => parseGromConfig("version: 1\nadmission:\n  maxModelAttempts: 0\n"),
+    /maxModelAttempts/,
+  );
+  assert.throws(
+    () => parseGromConfig("version: 1\nadmission:\n  maxModelAttempts: 4\n"),
+    /maxModelAttempts/,
+  );
+  assert.throws(
+    () => parseGromConfig("version: 1\nadmission:\n  maxRetryBackoffMs: 300001\n"),
+    /maxRetryBackoffMs/,
+  );
+});
+
+test("repository quota fallback can only reduce invocation caps and extend its window", () => {
+  const instance = parseGromConfig(`version: 1
+quota:
+  unreadable:
+    windowMs: 86400000
+    maxInvocationsPerRepository: 20
+    maxInvocationsPerInstance: 30
+`);
+  const repository = parseGromConfig(`version: 1
+quota:
+  unreadable:
+    windowMs: 172800000
+    maxInvocationsPerRepository: 8
+    maxInvocationsPerInstance: 40
+`);
+
+  assert.deepEqual(resolveGromConfig(instance, repository).config.quota.unreadable, {
+    windowMs: 172_800_000,
+    maxInvocationsPerRepository: 8,
+    maxInvocationsPerInstance: 30,
+  });
+});
+
+test("repository triage budgets can only narrow instance budgets", () => {
+  const instance = parseGromConfig(`version: 1
+triage:
+  budgets:
+    deep:
+      timeoutMs: 300000
+      maxWeightedTokens: 256000
+      maxOutputBytes: 131072
+`);
+  const repository = parseGromConfig(`version: 1
+triage:
+  budgets:
+    deep:
+      timeoutMs: 240000
+      maxWeightedTokens: 96000
+      maxOutputBytes: 98304
+`);
+
+  assert.deepEqual(resolveGromConfig(instance, repository).config.triage.budgets, {
+    deep: {
+      timeoutMs: 240_000,
+      maxWeightedTokens: 96_000,
+      maxOutputBytes: 98_304,
+    },
+  });
+});
+
+test("closed schema rejects secrets, unknown keys, aliases, and larger bounds", () => {
+  for (const source of [
+    "version: 1\nsecret: nope\n",
+    "version: 1\nreview:\n  budgets:\n    timeoutMs: 1800001\n",
+    "version: 1\nreview:\n  sections:\n    hidden: false\n",
+    "version: 1\nreview:\n  feedback:\n    maxPriorFindings: 65\n",
+    "version: 1\nreview:\n  conversation:\n    maxItems: 201\n",
+    "version: 1\ntriage:\n  budgets:\n    deep:\n      timeoutMs: 1800001\n",
+    "version: 1\ntriage:\n  budgets:\n    deep:\n      maxOutputBytes: 131073\n",
+    "version: 1\nreview:\n  tools:\n    enabled: false\n",
+    "version: 1\nreview:\n  tools:\n    maxToolCalls: 64\n",
+    "version: 1\nreview:\n  context:\n    maxChangedFiles: 101\n",
+    "version: 1\nreview:\n  context:\n    maxDiffBytes: 1048577\n",
+    "version: 1\nreview:\n  context:\n    unknown: true\n",
+    "version: 1\ntools:\n  enabled: false\n",
+    "version: 1\ninstructions:\n  order: repository-first\n",
+    "version: 1\ntriage:\n  metadata:\n    unknown: true\n",
+    "version: 1\ntriage:\n  budgets:\n    preflight:\n      timeoutMs: 1\n",
+    "version: 1\nintake: {}\n",
+    "version: 1\noutput: &output\n  language: ru\nreview: *output\n",
+  ]) {
+    assert.throws(() => parseGromConfig(source), GromConfigError);
+  }
+});
+
+test("auto language is deterministic", () => {
+  assert.equal(resolveOutputLanguage("auto", "Исправить ошибку"), "ru");
+  assert.equal(resolveOutputLanguage("auto", "Fix bug"), "en");
+  assert.equal(resolveOutputLanguage("auto", "123"), "en");
+});
+
+test("retired ignored configuration fields are rejected", () => {
+  for (const source of [
+    "version: 1\nengine:\n  routing:\n    stickyBy: subject_workflow\n",
+    "version: 1\nengine:\n  fallback:\n    maxAttempts: 1\n",
+    "version: 1\noutput:\n  verbosity: compact\n",
+    "version: 1\nreview:\n  template: custom-v2\n",
+    "version: 1\nreview:\n  observationsLimit: 3\n",
+    "version: 1\nreview:\n  sections:\n    advisoryCandidates: true\n",
+    "version: 1\nreview:\n  context:\n    maxChangedFiles: 100\n",
+    "version: 1\nreview:\n  conversation:\n    maxItems: 100\n",
+    "version: 1\nreview:\n  feedback:\n    maxPriorFindings: 32\n",
+    "version: 1\nreview:\n  feedback:\n    suppressAuthorizedFalsePositives: true\n",
+    "version: 1\ninstructions:\n  additionalRoots: [AGENTS.md]\n",
+    "version: 1\ninstructions:\n  maxDepth: 0\n",
+    "version: 1\ntriage:\n  budgets:\n    preflight:\n      timeoutMs: 90000\n",
+    "version: 1\ntriage:\n  metadata:\n    labels: {}\n",
+    "version: 1\nintake: {}\n",
+  ]) {
+    assert.throws(() => parseGromConfig(source), GromConfigError);
+  }
+});
+
+test("v2 config version is rejected", () => {
+  assert.throws(() => parseGromConfig("version: 2\n"), GromConfigError);
+});
+
+test("failure check conclusion is configurable and defaults to non-blocking", () => {
+  assert.equal(
+    resolveGromConfig(undefined, undefined).config.review.failureCheckConclusion,
+    "neutral",
+  );
+  assert.equal(
+    resolveGromConfig(
+      parseGromConfig("version: 1\nreview:\n  failureCheckConclusion: failure\n"),
+      undefined,
+    ).config.review.failureCheckConclusion,
+    "failure",
+  );
+  assert.throws(
+    () => parseGromConfig("version: 1\nreview:\n  failureCheckConclusion: success\n"),
+    /invalid GROM/u,
+  );
+});
+
+test("a configured assistant without an identifier is rejected at validation, not silently ignored", () => {
+  assert.throws(
+    () =>
+      resolveGromConfig(
+        parseGromConfig("version: 1\nadmission:\n  commandActors:\n    - automation[bot]\n"),
+        undefined,
+      ),
+    /commandActors/u,
+  );
+  assert.deepEqual(
+    resolveGromConfig(
+      parseGromConfig("version: 1\nadmission:\n  commandActors:\n    - automation[bot]#123456\n"),
+      undefined,
+    ).config.admission.commandActors,
+    ["automation[bot]#123456"],
+  );
+});
+
+test("one configured login with two identifiers is rejected instead of silently resolved", () => {
+  assert.throws(
+    () =>
+      resolveGromConfig(
+        parseGromConfig(
+          "version: 1\nadmission:\n  commandActors:\n    - old[bot]#111\n    - old[bot]#222\n",
+        ),
+        undefined,
+      ),
+    /names old\[bot\] twice/u,
+  );
+});
+
+test("only instance configuration can select the Claude authentication mode", () => {
+  const defaults = resolveGromConfig(parseGromConfig("version: 1\n"), undefined).config.engine;
+  assert.equal(defaults.providers.claude.credential, "subscription");
+  const instance = parseGromConfig(
+    "version: 1\nengine:\n  providers:\n    claude:\n      credential: gateway\n",
+  );
+  assert.equal(
+    resolveGromConfig(instance, undefined).config.engine.providers.claude.credential,
+    "gateway",
+  );
+  assert.throws(
+    () =>
+      resolveGromConfig(
+        instance,
+        parseGromConfig(
+          "version: 1\nengine:\n  providers:\n    claude:\n      credential: subscription\n",
+        ),
+      ),
+    GromConfigError,
+  );
+});
+
+test("the instance sets the pass count and the repository can only lower it", () => {
+  const passes = (instance: string, repository?: string) =>
+    resolveGromConfig(
+      parseGromConfig(instance),
+      repository === undefined ? undefined : parseGromConfig(repository),
+    ).config.review.passes;
+  assert.equal(passes("version: 1\n"), 1);
+  assert.equal(passes("version: 1\nreview:\n  passes: 2\n"), 2);
+  assert.equal(
+    passes("version: 1\nreview:\n  passes: 2\n", "version: 1\nreview:\n  passes: 1\n"),
+    1,
+  );
+  assert.equal(
+    passes("version: 1\nreview:\n  passes: 2\n", "version: 1\nreview:\n  passes: 4\n"),
+    2,
+  );
+  assert.throws(() => parseGromConfig("version: 1\nreview:\n  passes: 5\n"), GromConfigError);
+  assert.throws(() => parseGromConfig("version: 1\nreview:\n  passes: 0\n"), GromConfigError);
+});
+
+test("review publication defaults to shadow and can be enabled for an instance or repository", () => {
+  const mode = (instance?: string, repository?: string) =>
+    resolveGromConfig(
+      instance === undefined ? undefined : parseGromConfig(instance),
+      repository === undefined ? undefined : parseGromConfig(repository),
+    ).config.review.publicationMode;
+  assert.equal(mode(), "shadow");
+  assert.equal(
+    mode("version: 1\n", "version: 1\nreview:\n  publicationMode: enforce\n"),
+    "enforce",
+  );
+  assert.equal(mode("version: 1\nreview:\n  publicationMode: enforce\n"), "enforce");
+  assert.equal(
+    mode(
+      "version: 1\nreview:\n  publicationMode: enforce\n",
+      "version: 1\nreview:\n  publicationMode: shadow\n",
+    ),
+    "shadow",
+  );
+  assert.throws(
+    () => parseGromConfig("version: 1\nreview:\n  publicationMode: auto\n"),
+    GromConfigError,
+  );
+});

@@ -1,0 +1,28 @@
+name: Feature Request
+description: Propose a new capability or enhancement to GROM
+title: "[feat]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please check `CONSTITUTION.md` and `docs/product/review-invariants.md` first to make sure the proposal aligns with GROM's trust model and declarative project policy principles.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Motivation
+      description: What engineering or operational problem does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: How should this work from a repository user's or self-hosting operator's perspective?
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives / Trade-offs
+      description: Could this already be achieved via `.grom/grom.yaml` or exact-base instructions?

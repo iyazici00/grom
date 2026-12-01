@@ -1,0 +1,84 @@
+{
+  "name": "grom",
+  "version": "0.16.0",
+  "description": "GROM (GitHub Review & Operations Manager) — self-hosted, evidence-first AI code review and issue triage for GitHub.",
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/onecraft-ai/grom",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/onecraft-ai/grom.git"
+  },
+  "bugs": {
+    "url": "https://github.com/onecraft-ai/grom/issues"
+  },
+  "keywords": [
+    "github-app",
+    "code-review",
+    "ai-code-review",
+    "issue-triage",
+    "self-hosted",
+    "codex",
+    "claude"
+  ],
+  "private": true,
+  "type": "module",
+  "bin": {
+    "grom": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "!dist/**/*.test.js",
+    "!dist/**/*.test.d.ts",
+    "!dist/**/*test-helper.js",
+    "!dist/**/*test-helper.d.ts",
+    "!dist/engines/claude-auth-runner.*",
+    "!dist/engines/claude-auth-status.*",
+    "!dist/engines/claude-output-channel.*",
+    "!dist/engines/claude-review-entry.*",
+    "!dist/engines/claude-review-runner.*",
+    "!dist/engines/fixture-engine.*",
+    "!dist/review-eval.*",
+    "migrations",
+    "schemas/context-manifest.v1.schema.json",
+    "schemas/context-manifest.v4.schema.json",
+    "schemas/finding-location.v1.schema.json",
+    "schemas/grom-config.v1.schema.json",
+    "schemas/grom-report.v1.schema.json",
+    "schemas/issue-analysis.v1.schema.json",
+    "schemas/issue-specification.v2.schema.json",
+    "schemas/review.v5.schema.json"
+  ],
+  "engines": {
+    "node": ">=24.18.1 <25"
+  },
+  "packageManager": "npm@11.16.0",
+  "allowScripts": {
+    "better-sqlite3": false
+  },
+  "scripts": {
+    "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.json",
+    "pretest": "npm run build",
+    "test": "node --test dist/*.test.js dist/**/*.test.js scripts/*.test.mjs",
+    "test:security-container": "node scripts/security-container-acceptance.mjs",
+    "lint": "biome lint src scripts schemas fixtures package.json tsconfig.json biome.json",
+    "format": "biome format --write src scripts schemas fixtures package.json tsconfig.json biome.json",
+    "format:check": "biome format src scripts schemas fixtures package.json tsconfig.json biome.json",
+    "agent:check": "node scripts/agent-check.mjs",
+    "research:corpus": "node scripts/materialize-review-corpus.mjs",
+    "stand:prepare-large": "node scripts/prepare-large-stand-case.mjs",
+    "stand": "node scripts/local-stand.mjs"
+  },
+  "dependencies": {
+    "ajv": "8.20.0",
+    "better-sqlite3": "13.0.2",
+    "yaml": "2.9.0"
+  },
+  "devDependencies": {
+    "@anthropic-ai/claude-agent-sdk": "0.3.281",
+    "@biomejs/biome": "2.5.6",
+    "@types/better-sqlite3": "9.6.0",
+    "@types/node": "24.13.3",
+    "typescript": "7.0.2",
+    "zod": "4.0.0"
+  }
+}

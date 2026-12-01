@@ -1,0 +1,5 @@
+grom.example.com {
+    handle /webhooks/github {
+        reverse_proxy 127.0.0.1:8787
+    }
+}

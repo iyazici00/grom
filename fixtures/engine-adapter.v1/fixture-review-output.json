@@ -1,0 +1,54 @@
+{
+  "schema_version": "review.v5",
+  "installation_id": "10001",
+  "repository": {
+    "id": "20002",
+    "owner": "acme",
+    "name": "service"
+  },
+  "pull_request": {
+    "number": 42
+  },
+  "run_id": "run-review-42",
+  "merge_base_sha": "cccccccccccccccccccccccccccccccccccccccc",
+  "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "policy_hash": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+  "configuration_hash": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+  "engine": {
+    "adapter": "fixture",
+    "adapter_version": "1.0.0",
+    "model": "deterministic-fixture",
+    "credential_mode": "none"
+  },
+  "conclusion": "CLEAN",
+  "overview": {
+    "purpose": "Publish a deterministic review fixture.",
+    "changes": ["Exercise the model-owned Review contract."],
+    "files": [
+      {
+        "path": "src/publisher.ts",
+        "role": "Publishes the reviewed result."
+      }
+    ]
+  },
+  "summary": "The reviewed change has no candidate findings.",
+  "risk": "low",
+  "coverage": {
+    "status": "complete",
+    "context_manifest_digest": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+    "inventory_digest": "sha256:8888888888888888888888888888888888888888888888888888888888888888",
+    "reviewed": {
+      "count": 1,
+      "digest": "sha256:bb530afdb42c9882c0eda87da8c0442bba46739750ec6f0edea5cfd1de9e8b0e"
+    },
+    "omitted": {
+      "count": 0,
+      "digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+    }
+  },
+  "checks": [],
+  "unverified_assumptions": [],
+  "human_review_needs": [],
+  "findings": []
+}

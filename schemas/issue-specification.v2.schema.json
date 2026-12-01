@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:grom:schema:issue-specification:v2",
+  "title": "GROM model-owned issue specification v2",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "state",
+    "goal",
+    "non_goals",
+    "plan",
+    "acceptance",
+    "validation",
+    "risks",
+    "open_decisions",
+    "evidence_refs"
+  ],
+  "properties": {
+    "schema_version": { "const": "issue-specification.v2" },
+    "state": { "enum": ["ready", "needs_human"] },
+    "goal": { "$ref": "#/$defs/text" },
+    "non_goals": { "type": "array", "items": { "$ref": "#/$defs/text" } },
+    "plan": { "type": "array", "items": { "$ref": "#/$defs/text" } },
+    "acceptance": { "type": "array", "items": { "$ref": "#/$defs/text" } },
+    "validation": { "type": "array", "items": { "$ref": "#/$defs/text" } },
+    "risks": { "type": "array", "items": { "$ref": "#/$defs/text" } },
+    "open_decisions": { "type": "array", "items": { "$ref": "#/$defs/text" } },
+    "evidence_refs": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/text" }
+    }
+  },
+  "$defs": { "text": { "type": "string", "minLength": 1 } }
+}

@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "repositories": [
+    {
+      "installationId": "REPLACE",
+      "repositoryId": "REPLACE",
+      "owner": "octocat",
+      "name": "hello-world"
+    }
+  ]
+}

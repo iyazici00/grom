@@ -1,0 +1,91 @@
+# Local Evaluation Stand
+
+The local evaluation stand (`scripts/local-stand.mjs`) runs real agentic PR review, Issue analysis, or Issue specification against a local Git repository without touching GitHub.
+
+PR review uses the same exact-base policy, exact-head checkout, `context-manifest.v4`, `review.v5`, provider adapters, controller tools, and coverage validator as the production path. Issue specification reconstructs the nested production triage manifest and specification context manifest. GitHub metadata is supplied by a local adapter, and no Reviews or Check Runs are published.
+
+Replay, recordings, diff-only, and zero-tool modes do not exist for PR review.
+
+Discussion reconsideration is verified with two real agentic runs on the same base/head: the first with `--snapshot-output=/tmp/review.json`, and the second with `--reconsideration-from=/tmp/review.json --discussion=/tmp/comments.json`. `comments.json` contains an array of GitHub issue comments (`id`, `body`, `created_at`, `user: { id, login, type: "User" }`). The snapshot is the structured result of the first run—not a model recording—so the second run invokes a live model and repository tools.
+
+Re-review after a new push is verified with two runs on consecutive heads: `<base> <oldHead> --snapshot-output=/tmp/review.json`, followed by `<base> <newHead> --prior-from=/tmp/review.json`. The second run feeds findings from the first into the `delta` section with production fingerprints and `point_unchanged_since_prior_head` from `git diff` between heads; the stand config must enable `review.sections.delta`. The `context` stage prints `priorFindings`; the `review` stage prints `priorStatuses` (validation verdict per model status entry, plus `status: null` for omitted prior findings). `fixed` is accepted only when its evidence cites an observation digest from the current run (plus PR/issue context digests for PR-level or repo-wide policy findings).
+
+Review never runs or recommends CI-owned validation (builds, full test suites, linters, formatters, typecheckers, or static analyzers). `repo_shell` is strictly for reading/searching source code or narrow runtime reproduction of a specific hypothesis.
+
+## Quick Checks
+
+`source` and `context` stages run deterministically without invoking a model:
+
+```bash
+npm run build
+npm run stand -- <baseSha> <headSha> --repo-root=<repo> --stage=source
+npm run stand -- <baseSha> <headSha> --repo-root=<repo> --stage=context
+```
+
+Full `review` runs require digest-pinned provider and compute images. The provider container receives credentials without checkout access; the compute container receives a clean exact-head checkout without credentials or network access:
+
+```bash
+GROM_STAND_CODEX_IMAGE=sha256:<provider> \
+GROM_STAND_COMPUTE_IMAGE=sha256:<compute> \
+npm run stand -- <baseSha> <headSha> \
+  --repo-root=<repo> --engine=codex --config=fixtures/stand/instance.yaml
+```
+
+For Claude, pass `GROM_STAND_CLAUDE_IMAGE=sha256:<provider>` alongside `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` / `CLAUDE_CODE_OAUTH_TOKEN` (gateway mode) or `GROM_CLAUDE_HOME` (subscription mode). If your gateway sits behind a TLS-intercepting proxy, pass its CA PEM path via `GROM_STAND_CLAUDE_GATEWAY_CA` (mounted as `NODE_EXTRA_CA_CERTS`). Proxy environment variables (`HTTPS_PROXY`, `https_proxy`, etc.) pass through as-is, so host-local proxies should use `host.docker.internal` rather than `127.0.0.1`.
+
+## Issue Analysis & Specification Cases
+
+Specification uses the exact-base checkout, production-shaped triage context, `issue-specification.v2`, provider adapter, and validator. Input is a strict `stand-issue-specification-case.v1` JSON file specifying `installation_id`, `repository`, `expected_base_sha`, `target_revision_digest`, `context_retrieved_at`, `production_run_id`, `prior_subject_state`, `duplicate_evidence: { retrieved_at, items: [] }`, `expected_context_manifest_digest`, `specification_revision`, `issue`, and `issue_analysis`.
+
+Run `--stage=context` with `expected_context_manifest_digest: null` first to compute the `manifestDigest`, record it into the case file, and then run `--stage=specification` (which requires a sealed non-null digest):
+
+```bash
+GROM_STAND_CLAUDE_IMAGE=sha256:<provider> \
+GROM_STAND_COMPUTE_IMAGE=sha256:<compute> \
+npm run stand -- <baseSha> --stage=specification \
+  --issue-input=/tmp/issue-specification-case.json --repo-root=<repo>
+```
+
+Issue analysis uses `stand-issue-analysis-case.v1` (same shape without `specification_revision` and `issue_analysis`):
+
+```bash
+GROM_STAND_CLAUDE_IMAGE=sha256:<provider> \
+GROM_STAND_COMPUTE_IMAGE=sha256:<compute> \
+npm run stand -- <baseSha> --stage=analysis \
+  --issue-input=/tmp/issue-analysis-case.json --repo-root=<repo>
+```
+
+When `--snapshot-output` is given, the target path is exclusively reserved before inference so an existing or invalid path never wastes provider quota. If writing fails after inference, the full validated snapshot prints to stdout as a `snapshot_recovery` JSON line before exiting non-zero. Unfinished runs leave the mode-0600 placeholder in place for manual inspection without TOCTOU deletion.
+
+## Corpus & Large-Case Evaluation
+
+Semantic regression cases live in `fixtures/stand/corpus.v1.json`:
+
+```bash
+GROM_STAND_CODEX_IMAGE=sha256:<provider> \
+GROM_STAND_COMPUTE_IMAGE=sha256:<compute> \
+npm run stand -- --eval-case=<id> --eval-variant=faulty --repo-root=<repo>
+```
+
+Generate and test the 3,001-file / 32+ MiB large-diff case locally without storing large blobs in Git:
+
+```bash
+npm run stand:prepare-large -- --output=/tmp/grom-large-review
+npm run stand -- --eval-case=large-generated-runtime-regression \
+  --eval-variant=faulty --repo-root=/tmp/grom-large-review --stage=source
+```
+
+For cases with `fixed_head_sha`, `--eval-variant=fixed` forbids re-reporting the fixed defect while still allowing other evidence-backed findings.
+
+## Output Stages
+
+Each stage emits structured JSON:
+
+- `source`: exact base/head/merge-base, changed file count and digest, diff byte size and digest;
+- `context`: `context-manifest.v4` digest (PR review), triage manifest/prompt digest (Issue analysis), or specification wrapper and instruction manifest digests;
+- `review`: image digests, prompt digest, usage, tool trace digest, and findings;
+- `eval`: whether the oracle defect was found and required digest-bound observations were recorded;
+- `analysis`: image digests, digests, usage, validated `issue-analysis.v1`, and rendered comment body;
+- `specification`: image digests, digests, usage, and validated `issue-specification.v2`.
+
+Review succeeds only after `review.v5` schema/identity validation and the same-session adversarial completion challenge (`request_review_completion` followed by a fresh non-empty `repo_read` or `repo_diff` carrying `review_challenge_nonce`). `repo_shell`, search, and hosted web do not unlock completion. Zero tool trace cannot claim complete coverage, and `budget_exhausted`, incomplete inventory/diff, or missing required sources forbid a clean verdict.

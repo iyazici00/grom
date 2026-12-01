@@ -1,0 +1,29 @@
+GROM (GitHub Review & Operations Manager)
+Copyright 2026 OneCraft AI and GROM Contributors
+
+This product includes software developed at OneCraft AI (https://github.com/onecraft-ai/grom).
+
+---
+
+## Third-Party Runtime & Provider Notices
+
+GROM distributes source code under the Apache License, Version 2.0. Prebuilt
+container images are NOT distributed by this repository; operators build
+coordinator and provider images locally from the provided Dockerfiles.
+
+### Coordinator Runtime Dependencies (`package.json`)
+- `ajv` (MIT License)
+- `better-sqlite3` (MIT License)
+- `yaml` (ISC License)
+
+### Provider Control-Plane Images (`docker/`)
+- **Codex provider (`docker/codex.Dockerfile`)**: installs `@openai/codex`
+  (Apache License, Version 2.0).
+- **Claude provider (`docker/claude.Dockerfile`)**: installs
+  `@anthropic-ai/claude-agent-sdk`, which is distributed by Anthropic PBC under
+  proprietary terms ("© Anthropic PBC. All rights reserved", non-OSI license).
+  It is listed under `devDependencies` / optional provider image build only and
+  is not bundled into the coordinator runtime image.
+
+Usage of OpenAI/Codex or Anthropic/Claude services is governed by the terms
+between the self-hosting operator and the respective provider.

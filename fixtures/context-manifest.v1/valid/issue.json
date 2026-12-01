@@ -1,0 +1,75 @@
+{
+  "schema_version": "context-manifest.v1",
+  "run_id": "run-triage-7",
+  "installation_id": "10001",
+  "repository": {
+    "id": "20002",
+    "owner": "acme",
+    "name": "service"
+  },
+  "target": {
+    "type": "issue",
+    "number": 7,
+    "title": "Clarify retry behavior",
+    "body": "What should happen after a timeout?",
+    "state": "open",
+    "labels": ["needs-triage"]
+  },
+  "revision": {
+    "type": "issue",
+    "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "policy": {
+    "authoritative_base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "policy_hash": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "configuration_hash": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+  },
+  "intent": {
+    "status": "missing",
+    "reason": "The timeout outcome is not stated."
+  },
+  "changed_files": [],
+  "sources": [
+    {
+      "id": "source-issue",
+      "kind": "issue_metadata",
+      "trust": "untrusted",
+      "provenance": {
+        "provider": "github",
+        "locator": "acme/service#7",
+        "retrieved_at": "2026-08-01T11:00:00Z"
+      },
+      "content_digest": "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+    },
+    {
+      "id": "source-base",
+      "kind": "base_revision",
+      "trust": "authoritative",
+      "provenance": {
+        "provider": "repository_snapshot",
+        "locator": "git:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "retrieved_at": "2026-08-01T11:00:01Z"
+      },
+      "content_digest": "sha256:4444444444444444444444444444444444444444444444444444444444444444"
+    }
+  ],
+  "selection": {
+    "metadata_source_id": "source-issue",
+    "linked_issue_source_id": null,
+    "pull_request_body_source_id": null,
+    "ci_source_ids": [],
+    "codeowners_source_ids": [],
+    "base_instruction_source_ids": [],
+    "prior_finding_source_ids": [],
+    "dependency_source_ids": [],
+    "related_code_source_ids": [],
+    "related_documentation_source_ids": []
+  },
+  "omissions": [
+    {
+      "subject": "retry implementation",
+      "reason": "Deep triage has not started before clarification.",
+      "material": true
+    }
+  ]
+}

@@ -1,0 +1,214 @@
+{
+  "schema_version": "context-manifest.v1",
+  "run_id": "run-review-42",
+  "installation_id": "10001",
+  "repository": {
+    "id": "20002",
+    "owner": "acme",
+    "name": "service"
+  },
+  "target": {
+    "type": "pull_request",
+    "number": 42,
+    "title": "Make publication idempotent",
+    "body": "Keep one canonical review per exact head.",
+    "state": "open",
+    "draft": false,
+    "base_ref": "main",
+    "head_ref": "review-outbox"
+  },
+  "revision": {
+    "type": "pull_request",
+    "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "merge_base_sha": "cccccccccccccccccccccccccccccccccccccccc",
+    "full_diff_source_id": "source-diff"
+  },
+  "policy": {
+    "authoritative_base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "policy_hash": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "configuration_hash": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+  },
+  "intent": {
+    "status": "pull_request_body",
+    "source_id": "source-pr-body"
+  },
+  "changed_files": [
+    {
+      "path": "src/publisher.ts",
+      "status": "modified",
+      "additions": 20,
+      "deletions": 5,
+      "source_id": "source-changed-file"
+    }
+  ],
+  "sources": [
+    {
+      "id": "source-pr",
+      "kind": "pull_request_metadata",
+      "trust": "authoritative",
+      "provenance": {
+        "provider": "github",
+        "locator": "acme/service#42",
+        "retrieved_at": "2026-08-01T10:00:00Z"
+      },
+      "content_digest": "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+    },
+    {
+      "id": "source-base",
+      "kind": "base_revision",
+      "trust": "authoritative",
+      "provenance": {
+        "provider": "repository_snapshot",
+        "locator": "git:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "retrieved_at": "2026-08-01T10:00:01Z"
+      },
+      "content_digest": "sha256:4444444444444444444444444444444444444444444444444444444444444444"
+    },
+    {
+      "id": "source-head",
+      "kind": "head_revision",
+      "trust": "untrusted",
+      "provenance": {
+        "provider": "repository_snapshot",
+        "locator": "git:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "retrieved_at": "2026-08-01T10:00:02Z"
+      },
+      "content_digest": "sha256:5555555555555555555555555555555555555555555555555555555555555555"
+    },
+    {
+      "id": "source-merge-base",
+      "kind": "merge_base",
+      "trust": "authoritative",
+      "provenance": {
+        "provider": "repository_snapshot",
+        "locator": "git:cccccccccccccccccccccccccccccccccccccccc",
+        "retrieved_at": "2026-08-01T10:00:03Z"
+      },
+      "content_digest": "sha256:6666666666666666666666666666666666666666666666666666666666666666"
+    },
+    {
+      "id": "source-diff",
+      "kind": "full_diff",
+      "trust": "untrusted",
+      "provenance": {
+        "provider": "repository_snapshot",
+        "locator": "diff:cccccccccccccccccccccccccccccccccccccccc..bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "retrieved_at": "2026-08-01T10:00:04Z"
+      },
+      "content_digest": "sha256:7777777777777777777777777777777777777777777777777777777777777777"
+    },
+    {
+      "id": "source-changed-file",
+      "kind": "changed_file",
+      "trust": "untrusted",
+      "provenance": {
+        "provider": "repository_snapshot",
+        "locator": "src/publisher.ts@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "retrieved_at": "2026-08-01T10:00:05Z"
+      },
+      "content_digest": "sha256:8888888888888888888888888888888888888888888888888888888888888888"
+    },
+    {
+      "id": "source-pr-body",
+      "kind": "pull_request_body",
+      "trust": "untrusted",
+      "provenance": {
+        "provider": "github",
+        "locator": "acme/service#42:body",
+        "retrieved_at": "2026-08-01T10:00:06Z"
+      },
+      "content_digest": "sha256:9999999999999999999999999999999999999999999999999999999999999999"
+    },
+    {
+      "id": "source-ci",
+      "kind": "ci",
+      "trust": "authoritative",
+      "provenance": {
+        "provider": "github",
+        "locator": "check-suite:555",
+        "retrieved_at": "2026-08-01T10:00:07Z"
+      },
+      "content_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "id": "source-codeowners",
+      "kind": "codeowners",
+      "trust": "authoritative",
+      "provenance": {
+        "provider": "repository_snapshot",
+        "locator": "CODEOWNERS@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "retrieved_at": "2026-08-01T10:00:08Z"
+      },
+      "content_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    {
+      "id": "source-instructions",
+      "kind": "base_instruction",
+      "trust": "authoritative",
+      "provenance": {
+        "provider": "repository_snapshot",
+        "locator": "AGENTS.md@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "retrieved_at": "2026-08-01T10:00:09Z"
+      },
+      "content_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    },
+    {
+      "id": "source-prior",
+      "kind": "prior_grom_finding",
+      "trust": "authoritative",
+      "provenance": {
+        "provider": "grom_state",
+        "locator": "finding:GROM-17",
+        "retrieved_at": "2026-08-01T10:00:10Z"
+      },
+      "content_digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    },
+    {
+      "id": "source-dependency",
+      "kind": "dependency_version",
+      "trust": "authoritative",
+      "provenance": {
+        "provider": "package_manager",
+        "locator": "package-lock.json:better-sqlite3",
+        "retrieved_at": "2026-08-01T10:00:11Z"
+      },
+      "content_digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    },
+    {
+      "id": "source-related-code",
+      "kind": "related_code",
+      "trust": "authoritative",
+      "provenance": {
+        "provider": "repository_snapshot",
+        "locator": "src/outbox.ts@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "retrieved_at": "2026-08-01T10:00:12Z"
+      },
+      "content_digest": "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    },
+    {
+      "id": "source-doc",
+      "kind": "related_documentation",
+      "trust": "authoritative",
+      "provenance": {
+        "provider": "repository_snapshot",
+        "locator": "docs/publication.md@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "retrieved_at": "2026-08-01T10:00:13Z"
+      },
+      "content_digest": "sha256:1212121212121212121212121212121212121212121212121212121212121212"
+    }
+  ],
+  "selection": {
+    "metadata_source_id": "source-pr",
+    "linked_issue_source_id": null,
+    "pull_request_body_source_id": "source-pr-body",
+    "ci_source_ids": ["source-ci"],
+    "codeowners_source_ids": ["source-codeowners"],
+    "base_instruction_source_ids": ["source-instructions"],
+    "prior_finding_source_ids": ["source-prior"],
+    "dependency_source_ids": ["source-dependency"],
+    "related_code_source_ids": ["source-related-code"],
+    "related_documentation_source_ids": ["source-doc"]
+  },
+  "omissions": []
+}

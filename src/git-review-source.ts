@@ -1,0 +1,1127 @@
+import { execFile, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  chmodSync,
+  closeSync,
+  createReadStream,
+  createWriteStream,
+  lstatSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, isAbsolute, join, relative } from "node:path";
+import { createInterface } from "node:readline";
+import { pipeline } from "node:stream/promises";
+import { promisify } from "node:util";
+import type { GitHubInstallationTokenProvider } from "./github-app.js";
+import type { InstructionSnapshot, SnapshotTreeEntry } from "./instruction-manifest.js";
+import { createAnalysisSnapshotDirectory } from "./runtime-paths.js";
+
+const execFileAsync = promisify(execFile);
+const gitObjectId = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
+const repositoryCoordinate = /^[A-Za-z0-9_.-]{1,100}$/u;
+const diffPageBytes = 128 * 1024;
+
+type GitChangedFileStatus = "added" | "modified" | "removed" | "renamed" | "copied";
+
+export interface GitChangedFile {
+  readonly path: string;
+  readonly previousPath?: string;
+  readonly status: GitChangedFileStatus;
+  readonly additions: number;
+  readonly deletions: number;
+}
+
+export interface GitDiffAnchorRange {
+  readonly path: string;
+  readonly side: "LEFT" | "RIGHT";
+  readonly startLine: number;
+  readonly endLine: number;
+}
+
+interface GitDiffPage {
+  readonly path: string;
+  readonly inventoryDigest: string;
+  readonly diffDigest: string;
+  readonly cursor: number;
+  readonly nextCursor: number | null;
+  readonly content: string;
+  readonly contentBase64: string;
+}
+
+interface GitChangesPage {
+  readonly inventoryDigest: string;
+  readonly total: number;
+  readonly cursor: number;
+  readonly nextCursor: number | null;
+  readonly files: readonly GitChangedFile[];
+}
+
+interface GitDiffSection {
+  readonly path: string;
+  readonly start: number;
+  readonly end: number;
+}
+
+export interface GitDiffStoreDescriptor {
+  readonly path: string;
+  readonly digest: string;
+  readonly byteLength: number;
+  readonly inventory: readonly GitChangedFile[];
+  readonly inventoryDigest: string;
+  readonly sections: readonly GitDiffSection[];
+  readonly anchorRanges: readonly GitDiffAnchorRange[];
+}
+
+export class GitDiffStore {
+  readonly path: string;
+  readonly digest: string;
+  readonly byteLength: number;
+  readonly inventory: readonly GitChangedFile[];
+  readonly inventoryDigest: string;
+  readonly anchorRanges: readonly GitDiffAnchorRange[];
+  readonly #sectionValues: readonly GitDiffSection[];
+  readonly #sections: ReadonlyMap<string, GitDiffSection>;
+
+  constructor(input: GitDiffStoreDescriptor) {
+    this.path = input.path;
+    this.digest = input.digest;
+    this.byteLength = input.byteLength;
+    this.inventory = input.inventory;
+    this.inventoryDigest = input.inventoryDigest;
+    this.anchorRanges = input.anchorRanges;
+    this.#sectionValues = input.sections;
+    this.#sections = new Map(input.sections.map((section) => [section.path, section]));
+  }
+
+  descriptor(): GitDiffStoreDescriptor {
+    return {
+      path: this.path,
+      digest: this.digest,
+      byteLength: this.byteLength,
+      inventory: this.inventory,
+      inventoryDigest: this.inventoryDigest,
+      sections: this.#sectionValues,
+      anchorRanges: this.anchorRanges,
+    };
+  }
+
+  changes(cursor = 0, pageSize = 200): GitChangesPage {
+    if (!Number.isSafeInteger(cursor) || cursor < 0 || cursor > this.inventory.length) {
+      throw new Error("repo_changes cursor is invalid");
+    }
+    if (!Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > 500) {
+      throw new Error("repo_changes page size is invalid");
+    }
+    const end = Math.min(this.inventory.length, cursor + pageSize);
+    return {
+      inventoryDigest: this.inventoryDigest,
+      total: this.inventory.length,
+      cursor,
+      nextCursor: end < this.inventory.length ? end : null,
+      files: this.inventory.slice(cursor, end),
+    };
+  }
+
+  diff(path: string, cursor = 0): GitDiffPage {
+    const section = this.#sections.get(path);
+    if (section === undefined) throw new Error("changed path is absent from trusted diff");
+    const length = section.end - section.start;
+    if (!Number.isSafeInteger(cursor) || cursor < 0 || cursor > length) {
+      throw new Error("repo_diff cursor is invalid");
+    }
+    const remaining = length - cursor;
+    const bytes = Math.min(diffPageBytes, remaining);
+    const content = Buffer.alloc(bytes);
+    const descriptor = openSync(this.path, "r");
+    try {
+      const read = readSync(descriptor, content, 0, bytes, section.start + cursor);
+      if (read !== bytes) throw new Error("trusted diff changed during review");
+    } finally {
+      closeSync(descriptor);
+    }
+    const nextCursor = cursor + bytes < length ? cursor + bytes : null;
+    return {
+      path,
+      inventoryDigest: this.inventoryDigest,
+      diffDigest: this.digest,
+      cursor,
+      nextCursor,
+      content: content.toString("utf8"),
+      contentBase64: content.toString("base64"),
+    };
+  }
+}
+
+interface GitReviewSource {
+  readonly baseSha: string;
+  readonly headSha: string;
+  readonly mergeBaseSha: string;
+  readonly baseSnapshot: InstructionSnapshot;
+  readonly controllerRepositoryPath: string;
+  readonly workspacePath: string;
+  readonly diff: GitDiffStore;
+  readonly snapshotFiles: readonly { readonly path: string; readonly lineCount: number }[];
+  readonly changedPathsSincePriorHead: readonly string[] | null;
+  readonly omissions: readonly {
+    readonly path: string;
+    readonly reason: "submodule_unavailable" | "lfs_object_unavailable";
+  }[];
+  dispose(): void;
+}
+
+class LocalGitInstructionSnapshot implements InstructionSnapshot {
+  readonly baseSha: string;
+  readonly tree: readonly SnapshotTreeEntry[];
+  readonly #repositoryPath: string;
+  readonly #blobs: ReadonlyMap<string, SnapshotTreeEntry>;
+  readonly #signal: AbortSignal;
+
+  private constructor(input: {
+    readonly repositoryPath: string;
+    readonly baseSha: string;
+    readonly tree: readonly SnapshotTreeEntry[];
+    readonly signal: AbortSignal;
+  }) {
+    this.#repositoryPath = input.repositoryPath;
+    this.baseSha = input.baseSha;
+    this.tree = input.tree;
+    this.#signal = input.signal;
+    this.#blobs = new Map(
+      input.tree.filter(({ type }) => type === "blob").map((entry) => [entry.path, entry]),
+    );
+  }
+
+  static async create(
+    repositoryPath: string,
+    baseSha: string,
+    signal: AbortSignal,
+  ): Promise<LocalGitInstructionSnapshot> {
+    const output = await git(
+      repositoryPath,
+      ["ls-tree", "-r", "-t", "-z", "--full-tree", baseSha],
+      {
+        signal,
+      },
+    );
+    const tree = splitNul(output).flatMap((record): readonly SnapshotTreeEntry[] => {
+      const tab = record.indexOf("\t");
+      if (tab < 0) throw new Error("git base tree output is invalid");
+      const metadata = record.slice(0, tab).split(" ");
+      const path = record.slice(tab + 1);
+      const mode = metadata[0];
+      const type = metadata[1];
+      const sha = metadata[2];
+      if (path.length === 0 || sha === undefined || !gitObjectId.test(sha)) {
+        throw new Error("git base tree output is invalid");
+      }
+      if (type === "commit" && mode === "160000") return [];
+      if (type === "tree" && mode === "040000") return [{ path, type, sha, mode }];
+      if (type === "blob" && ["100644", "100755", "120000"].includes(mode ?? "")) {
+        return [{ path, type, sha, mode: mode as "100644" | "100755" | "120000" }];
+      }
+      throw new Error("git base tree entry is unsupported");
+    });
+    return new LocalGitInstructionSnapshot({ repositoryPath, baseSha, tree, signal });
+  }
+
+  async read(path: string): Promise<{ readonly blobSha: string; readonly content: string }> {
+    const entry = this.#blobs.get(path);
+    if (entry === undefined) throw new Error(`exact-base path is absent: ${path}`);
+    const content = await git(this.#repositoryPath, ["cat-file", "blob", entry.sha], {
+      signal: this.#signal,
+    });
+    return { blobSha: entry.sha, content };
+  }
+}
+
+interface GitReviewSourceRequest {
+  readonly owner: string;
+  readonly name: string;
+  readonly pullRequestNumber: number;
+  readonly baseRef: string;
+  readonly baseSha: string;
+  readonly headSha: string;
+  readonly priorHeadSha?: string;
+  readonly knownSecrets: readonly string[];
+  readonly signal: AbortSignal;
+}
+
+export type GitReviewSourceFactory = (request: GitReviewSourceRequest) => Promise<GitReviewSource>;
+
+interface GitSnapshotSourceRequest {
+  readonly owner: string;
+  readonly name: string;
+  readonly sha: string;
+  readonly knownSecrets: readonly string[];
+  readonly signal: AbortSignal;
+}
+
+export interface GitSnapshotSource {
+  readonly sha: string;
+  readonly workspacePath: string;
+  readonly sourcesAdvisory?: string;
+  dispose(): void;
+}
+
+export type GitSnapshotSourceFactory = (
+  request: GitSnapshotSourceRequest,
+) => Promise<GitSnapshotSource>;
+
+function digest(value: string | Buffer): string {
+  return `sha256:${createHash("sha256").update(value).digest("hex")}`;
+}
+
+function readLocalSourcesAdvisory(root: string): string | undefined {
+  const path = join(root, ".grom", "sources.md");
+  try {
+    const stat = lstatSync(path);
+    if (!stat.isFile() || stat.isSymbolicLink()) {
+      throw new Error(".grom/sources.md must be a regular exact-base file");
+    }
+    if (stat.size > 64 * 1024) throw new Error(".grom/sources.md exceeds 64 KiB");
+    return readFileSync(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+function assertObjectId(value: string, label: string): void {
+  if (!gitObjectId.test(value)) throw new Error(`${label} is invalid`);
+}
+
+function gitArguments(
+  repositoryPath: string,
+  argumentsValue: readonly string[],
+): readonly string[] {
+  return [`--git-dir=${repositoryPath}`, ...argumentsValue];
+}
+
+// A promisified `execFile` failure arrives as `Command failed: <full command>\n<stderr>`, and the
+// snapshot command line exceeds the journal entry limit, so the operator only saw a fragment of it.
+// The command is useless to them, so the subcommand and exit code go out, while stderr goes into
+// `operatorDiagnostic` as a tail: `sanitizeText` truncates from the head, and git's cause is at the end.
+const gitDiagnosticLimit = 200;
+
+function gitSubcommand(argumentsValue: readonly string[]): string {
+  for (let index = 0; index < argumentsValue.length; index += 1) {
+    const value = argumentsValue[index] as string;
+    if (value === "-c") index += 1;
+    else if (!value.startsWith("-")) return /^[a-z][a-z-]{0,31}$/u.test(value) ? value : "command";
+  }
+  return "command";
+}
+
+function gitFailure(argumentsValue: readonly string[], error: unknown): unknown {
+  const record = error as { readonly code?: unknown; readonly signal?: unknown; stderr?: unknown };
+  if (record.code === "ABORT_ERR") return error;
+  const status = record.code ?? record.signal ?? "unknown";
+  const failure: Error & {
+    code?: unknown;
+    signal?: unknown;
+    operatorDiagnostic?: string;
+  } = new Error(`git ${gitSubcommand(argumentsValue)} failed (${String(status)})`, {
+    cause: error,
+  });
+  // `sanitizeError` fills the machine-readable `error.code` only from the error property: without
+  // copying it over, a string code like `ENOENT` would remain just a word inside the message text.
+  if (record.code !== undefined) failure.code = record.code;
+  if (record.signal !== undefined) failure.signal = record.signal;
+  const stderr = typeof record.stderr === "string" ? record.stderr.trim() : "";
+  if (stderr.length > 0) failure.operatorDiagnostic = stderr.slice(-gitDiagnosticLimit);
+  return failure;
+}
+
+async function git(
+  repositoryPath: string,
+  argumentsValue: readonly string[],
+  options: {
+    readonly env?: NodeJS.ProcessEnv;
+    readonly maxBuffer?: number;
+    readonly signal?: AbortSignal;
+  } = {},
+): Promise<string> {
+  try {
+    const result = await execFileAsync("git", gitArguments(repositoryPath, argumentsValue), {
+      encoding: "utf8",
+      maxBuffer: options.maxBuffer ?? 64 * 1024 * 1024,
+      env: options.env ?? gitEnvironment(dirname(repositoryPath)),
+      signal: options.signal,
+    });
+    return result.stdout;
+  } catch (error) {
+    throw gitFailure(argumentsValue, error);
+  }
+}
+
+function splitNul(value: string): string[] {
+  const fields = value.split("\0");
+  if (fields.at(-1) === "") fields.pop();
+  return fields;
+}
+
+function parseNameStatus(
+  value: string,
+): readonly Omit<GitChangedFile, "additions" | "deletions">[] {
+  const fields = splitNul(value);
+  const result: Omit<GitChangedFile, "additions" | "deletions">[] = [];
+  for (let index = 0; index < fields.length; ) {
+    const marker = fields[index++];
+    if (marker === undefined) throw new Error("git name-status output is invalid");
+    const code = marker[0];
+    const status: GitChangedFileStatus =
+      code === "A"
+        ? "added"
+        : code === "M" || code === "T" || code === "U"
+          ? "modified"
+          : code === "D"
+            ? "removed"
+            : code === "R"
+              ? "renamed"
+              : code === "C"
+                ? "copied"
+                : (() => {
+                    throw new Error("git name-status output has an unsupported status");
+                  })();
+    const first = fields[index++];
+    if (first === undefined || first.length === 0) {
+      throw new Error("git name-status output is invalid");
+    }
+    if (status === "renamed" || status === "copied") {
+      const path = fields[index++];
+      if (path === undefined || path.length === 0) {
+        throw new Error("git name-status rename output is invalid");
+      }
+      result.push({ path, previousPath: first, status });
+    } else {
+      result.push({ path: first, status });
+    }
+  }
+  return result;
+}
+
+function parseCount(value: string): number {
+  if (value === "-") return 0;
+  if (!/^(?:0|[1-9][0-9]*)$/u.test(value)) throw new Error("git numstat output is invalid");
+  const result = Number(value);
+  if (!Number.isSafeInteger(result)) throw new Error("git numstat count is unsafe");
+  return result;
+}
+
+function parseNumstat(
+  value: string,
+): ReadonlyMap<string, { additions: number; deletions: number }> {
+  const fields = splitNul(value);
+  const result = new Map<string, { additions: number; deletions: number }>();
+  for (let index = 0; index < fields.length; ) {
+    const record = fields[index++];
+    if (record === undefined) throw new Error("git numstat output is invalid");
+    const firstTab = record.indexOf("\t");
+    const secondTab = record.indexOf("\t", firstTab + 1);
+    if (firstTab < 0 || secondTab < 0) throw new Error("git numstat output is invalid");
+    const additions = parseCount(record.slice(0, firstTab));
+    const deletions = parseCount(record.slice(firstTab + 1, secondTab));
+    const directPath = record.slice(secondTab + 1);
+    let path: string;
+    if (directPath.length > 0) {
+      path = directPath;
+    } else {
+      const previousPath = fields[index++];
+      path = fields[index++] ?? "";
+      if (previousPath === undefined || previousPath.length === 0 || path.length === 0) {
+        throw new Error("git numstat rename output is invalid");
+      }
+    }
+    if (result.has(path)) throw new Error("git numstat contains duplicate paths");
+    result.set(path, { additions, deletions });
+  }
+  return result;
+}
+
+async function inventory(
+  repositoryPath: string,
+  mergeBaseSha: string,
+  headSha: string,
+  signal: AbortSignal,
+): Promise<readonly GitChangedFile[]> {
+  const common = ["--find-renames", "--find-copies", mergeBaseSha, headSha] as const;
+  const parent = dirname(repositoryPath);
+  const statusPath = join(parent, "name-status.z");
+  const numstatPath = join(parent, "numstat.z");
+  try {
+    await Promise.all([
+      writeGitOutput(
+        repositoryPath,
+        ["diff", "--name-status", "-z", ...common],
+        statusPath,
+        signal,
+      ),
+      writeGitOutput(repositoryPath, ["diff", "--numstat", "-z", ...common], numstatPath, signal),
+    ]);
+    const parsedCounts = parseNumstat(readFileSync(numstatPath, "utf8"));
+    const files = parseNameStatus(readFileSync(statusPath, "utf8")).map((file) => {
+      const count = parsedCounts.get(file.path);
+      if (count === undefined) throw new Error("git inventory sources disagree");
+      return { ...file, ...count };
+    });
+    if (files.length !== parsedCounts.size) throw new Error("git inventory sources disagree");
+    return files;
+  } finally {
+    rmSync(statusPath, { force: true });
+    rmSync(numstatPath, { force: true });
+  }
+}
+
+async function writeGitOutput(
+  repositoryPath: string,
+  argumentsValue: readonly string[],
+  path: string,
+  signal: AbortSignal,
+): Promise<void> {
+  const child = spawn("git", gitArguments(repositoryPath, argumentsValue), {
+    stdio: ["ignore", "pipe", "pipe"],
+    env: gitEnvironment(dirname(repositoryPath)),
+    signal,
+  });
+  if (child.stdout === null || child.stderr === null) throw new Error("git diff pipes are absent");
+  let stderr = "";
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk: string) => {
+    if (stderr.length < 64 * 1024) stderr += chunk;
+  });
+  const exited = new Promise<void>((resolve, reject) => {
+    child.once("error", reject);
+    child.once("exit", (code, signal) => {
+      if (code === 0) resolve();
+      else reject(new Error(`git diff failed (${String(code ?? signal)}): ${stderr.trim()}`));
+    });
+  });
+  await Promise.all([
+    pipeline(child.stdout, createWriteStream(path, { flags: "wx", mode: 0o600 })),
+    exited,
+  ]);
+}
+
+async function writeDiff(
+  repositoryPath: string,
+  mergeBaseSha: string,
+  headSha: string,
+  path: string,
+  signal: AbortSignal,
+): Promise<void> {
+  await writeGitOutput(
+    repositoryPath,
+    ["diff", "--binary", "--full-index", "--find-renames", "--find-copies", mergeBaseSha, headSha],
+    path,
+    signal,
+  );
+}
+
+function gitEnvironment(home: string): NodeJS.ProcessEnv {
+  return {
+    PATH: process.env.PATH,
+    HOME: home,
+    XDG_CONFIG_HOME: home,
+    LANG: "C.UTF-8",
+    LC_ALL: "C.UTF-8",
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_CONFIG_NOSYSTEM: "1",
+  };
+}
+
+async function fileDigest(path: string): Promise<string> {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(path)) hash.update(chunk as Buffer);
+  return `sha256:${hash.digest("hex")}`;
+}
+
+async function diffOffsets(path: string): Promise<readonly number[]> {
+  const marker = Buffer.from("\ndiff --git ");
+  const offsets: number[] = [];
+  let carry = Buffer.alloc(0);
+  let consumed = 0;
+  for await (const value of createReadStream(path)) {
+    const chunk = value as Buffer;
+    const combined = Buffer.concat([carry, chunk]);
+    const absoluteStart = consumed - carry.length;
+    if (consumed === 0 && combined.subarray(0, marker.length - 1).equals(marker.subarray(1))) {
+      offsets.push(0);
+    }
+    let searchAt = 0;
+    while (true) {
+      const found = combined.indexOf(marker, searchAt);
+      if (found < 0) break;
+      const absolute = absoluteStart + found + 1;
+      if (offsets.at(-1) !== absolute) offsets.push(absolute);
+      searchAt = found + marker.length;
+    }
+    consumed += chunk.length;
+    carry = combined.subarray(Math.max(0, combined.length - marker.length + 1));
+  }
+  return offsets;
+}
+
+async function anchorRanges(
+  path: string,
+  inventoryValue: readonly GitChangedFile[],
+): Promise<readonly GitDiffAnchorRange[]> {
+  const result: GitDiffAnchorRange[] = [];
+  let fileIndex = -1;
+  const lines = createInterface({
+    input: createReadStream(path),
+    crlfDelay: Number.POSITIVE_INFINITY,
+  });
+  for await (const line of lines) {
+    if (line.startsWith("diff --git ")) {
+      fileIndex += 1;
+      continue;
+    }
+    if (!line.startsWith("@@ ")) continue;
+    const match = /^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@/u.exec(line);
+    const file = inventoryValue[fileIndex];
+    if (match === null || file === undefined) throw new Error("git patch hunk is invalid");
+    const leftStart = Number(match[1]);
+    const leftCount = match[2] === undefined ? 1 : Number(match[2]);
+    const rightStart = Number(match[3]);
+    const rightCount = match[4] === undefined ? 1 : Number(match[4]);
+    if (
+      ![leftStart, leftCount, rightStart, rightCount].every(Number.isSafeInteger) ||
+      leftCount < 0 ||
+      rightCount < 0
+    ) {
+      throw new Error("git patch hunk is unsafe");
+    }
+    if (leftCount > 0) {
+      result.push({
+        path: file.previousPath ?? file.path,
+        side: "LEFT",
+        startLine: leftStart,
+        endLine: leftStart + leftCount - 1,
+      });
+    }
+    if (rightCount > 0) {
+      result.push({
+        path: file.path,
+        side: "RIGHT",
+        startLine: rightStart,
+        endLine: rightStart + rightCount - 1,
+      });
+    }
+  }
+  return result;
+}
+
+function inside(root: string, candidate: string): boolean {
+  const value = relative(root, candidate);
+  return value !== ".." && !value.startsWith("../") && !isAbsolute(value);
+}
+
+function lineCount(content: Buffer): number {
+  if (content.length === 0) return 0;
+  let count = 0;
+  for (const byte of content) if (byte === 10) count += 1;
+  return content.at(-1) === 10 ? count : count + 1;
+}
+
+function workspaceRejection(
+  message: string,
+  entry?: {
+    readonly kind: "broken_symlink" | "unsafe_symlink" | "unsupported_entry";
+    readonly path: string;
+  },
+): Error {
+  return Object.assign(new Error(message), {
+    code: "workspace_content_rejected",
+    ...(entry === undefined ? {} : { rejectedWorkspaceEntry: entry }),
+  });
+}
+
+function scanWorkspace(
+  workspacePath: string,
+  knownSecrets: readonly string[],
+): {
+  readonly files: readonly { readonly path: string; readonly lineCount: number }[];
+  readonly omissions: readonly {
+    readonly path: string;
+    readonly reason: "lfs_object_unavailable";
+  }[];
+} {
+  const root = realpathSync(workspacePath);
+  const files: { path: string; lineCount: number }[] = [];
+  const omissions: Array<{ path: string; reason: "lfs_object_unavailable" }> = [];
+  const visit = (current: string): void => {
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      const absolute = join(current, entry.name);
+      const path = relative(root, absolute);
+      if (entry.isSymbolicLink()) {
+        let resolved: string;
+        try {
+          resolved = realpathSync(absolute);
+        } catch {
+          throw workspaceRejection(`exact-head workspace contains a broken symlink: ${path}`, {
+            kind: "broken_symlink",
+            path,
+          });
+        }
+        if (!inside(root, resolved)) {
+          throw workspaceRejection(`exact-head workspace contains an unsafe symlink: ${path}`, {
+            kind: "unsafe_symlink",
+            path,
+          });
+        }
+        continue;
+      }
+      if (entry.isDirectory()) {
+        visit(absolute);
+        continue;
+      }
+      if (!entry.isFile())
+        throw workspaceRejection(`exact-head workspace contains an unsupported entry: ${path}`, {
+          kind: "unsupported_entry",
+          path,
+        });
+      const content = readFileSync(absolute);
+      if (
+        knownSecrets.some(
+          (secret) => secret.length >= 8 && content.includes(Buffer.from(secret, "utf8")),
+        )
+      ) {
+        // The credential path never goes into the status: it stays only in the durable journal.
+        throw workspaceRejection(
+          `exact-head workspace contains controller credential material: ${path}`,
+        );
+      }
+      if (
+        content
+          .subarray(0, 256)
+          .toString("utf8")
+          .startsWith("version https://git-lfs.github.com/spec/v1\n")
+      ) {
+        omissions.push({ path, reason: "lfs_object_unavailable" });
+        continue;
+      }
+      if (!content.subarray(0, 8_192).includes(0))
+        files.push({ path, lineCount: lineCount(content) });
+    }
+  };
+  visit(root);
+  files.sort((left, right) => left.path.localeCompare(right.path));
+  omissions.sort((left, right) => left.path.localeCompare(right.path));
+  return { files, omissions };
+}
+
+async function gitlinkPaths(
+  repositoryPath: string,
+  headSha: string,
+  signal: AbortSignal,
+): Promise<readonly string[]> {
+  return splitNul(
+    await git(repositoryPath, ["ls-tree", "-r", "-z", "--full-tree", headSha], { signal }),
+  ).flatMap((record) => {
+    const tab = record.indexOf("\t");
+    if (tab < 0) throw new Error("git head tree output is invalid");
+    const metadata = record.slice(0, tab).split(" ");
+    return metadata[0] === "160000" && metadata[1] === "commit" ? [record.slice(tab + 1)] : [];
+  });
+}
+
+async function initializeBareRepository(root: string, signal: AbortSignal): Promise<string> {
+  const repositoryPath = join(root, "objects.git");
+  try {
+    await execFileAsync("git", ["init", "--bare", repositoryPath], {
+      encoding: "utf8",
+      env: gitEnvironment(root),
+      signal,
+    });
+  } catch (error) {
+    throw gitFailure(["init"], error);
+  }
+  chmodSync(repositoryPath, 0o700);
+  return repositoryPath;
+}
+
+// The prior head is a delta convenience, not an authority: an unreachable ref only suppresses the
+// "missed earlier" label, and the run continues on the exact base and exact head.
+async function pathsChangedSincePriorHead(input: {
+  readonly repositoryPath: string;
+  readonly priorHeadSha: string | undefined;
+  readonly headSha: string;
+  readonly signal: AbortSignal;
+}): Promise<readonly string[] | null> {
+  if (input.priorHeadSha === undefined) return null;
+  const resolved = await git(input.repositoryPath, ["rev-parse", "refs/grom/prior-head^{commit}"], {
+    signal: input.signal,
+  }).catch(() => "");
+  if (resolved.trim() !== input.priorHeadSha) return null;
+  const names = await git(
+    input.repositoryPath,
+    ["diff", "--name-only", "--no-renames", "-z", input.priorHeadSha, input.headSha],
+    { signal: input.signal },
+  ).catch(() => null);
+  return names === null ? null : names.split("\0").filter((value) => value.length > 0);
+}
+
+async function materializeSource(input: {
+  readonly baseSha: string;
+  readonly headSha: string;
+  readonly priorHeadSha?: string;
+  readonly knownSecrets: readonly string[];
+  readonly signal: AbortSignal;
+  readonly acquire: (
+    repositoryPath: string,
+    root: string,
+    ephemeralSecrets: string[],
+  ) => Promise<void>;
+}): Promise<GitReviewSource> {
+  assertObjectId(input.baseSha, "base SHA");
+  assertObjectId(input.headSha, "head SHA");
+  if (input.priorHeadSha !== undefined) assertObjectId(input.priorHeadSha, "prior head SHA");
+  const root = createAnalysisSnapshotDirectory("grom-git-review-");
+  chmodSync(root, 0o700);
+  try {
+    const repositoryPath = await initializeBareRepository(root, input.signal);
+    const ephemeralSecrets: string[] = [];
+    await input.acquire(repositoryPath, root, ephemeralSecrets);
+    const [resolvedBase, resolvedHead] = await Promise.all([
+      git(repositoryPath, ["rev-parse", "refs/grom/base^{commit}"], { signal: input.signal }),
+      git(repositoryPath, ["rev-parse", "refs/grom/head^{commit}"], { signal: input.signal }),
+    ]);
+    if (resolvedBase.trim() !== input.baseSha || resolvedHead.trim() !== input.headSha) {
+      throw new Error("fetched Git revisions do not match GitHub authority");
+    }
+    const mergeBases = (
+      await git(repositoryPath, ["merge-base", "--all", input.baseSha, input.headSha], {
+        signal: input.signal,
+      })
+    )
+      .trim()
+      .split("\n")
+      .filter((value) => value.length > 0);
+    if (mergeBases.length !== 1 || !gitObjectId.test(mergeBases[0] ?? "")) {
+      throw new Error("Git review requires exactly one merge base");
+    }
+    const mergeBaseSha = mergeBases[0] as string;
+    const baseSnapshot = await LocalGitInstructionSnapshot.create(
+      repositoryPath,
+      input.baseSha,
+      input.signal,
+    );
+    const inventoryValue = await inventory(
+      repositoryPath,
+      mergeBaseSha,
+      input.headSha,
+      input.signal,
+    );
+    const inventoryDigest = digest(JSON.stringify(inventoryValue));
+    const diffPath = join(root, "review.diff");
+    await writeDiff(repositoryPath, mergeBaseSha, input.headSha, diffPath, input.signal);
+    const byteLength = statSync(diffPath).size;
+    const offsets = await diffOffsets(diffPath);
+    if (offsets.length !== inventoryValue.length) {
+      throw new Error("git inventory and patch sections disagree");
+    }
+    const sections = offsets.map((start, index) => ({
+      path: (inventoryValue[index] as GitChangedFile).path,
+      start,
+      end: offsets[index + 1] ?? byteLength,
+    }));
+    const ranges = await anchorRanges(diffPath, inventoryValue);
+    const workspacePath = join(root, "workspace");
+    await git(
+      repositoryPath,
+      ["worktree", "add", "--detach", "--force", workspacePath, input.headSha],
+      { signal: input.signal },
+    );
+    const gitPointer = join(workspacePath, ".git");
+    if (!lstatSync(gitPointer).isFile()) throw new Error("exact-head worktree identity is invalid");
+    rmSync(gitPointer, { force: true });
+    chmodSync(workspacePath, 0o755);
+    const snapshot = scanWorkspace(workspacePath, [...input.knownSecrets, ...ephemeralSecrets]);
+    const submodules = await gitlinkPaths(repositoryPath, input.headSha, input.signal);
+    const changedPathsSincePriorHead = await pathsChangedSincePriorHead({
+      repositoryPath,
+      priorHeadSha: input.priorHeadSha,
+      headSha: input.headSha,
+      signal: input.signal,
+    });
+    const store = new GitDiffStore({
+      path: diffPath,
+      digest: await fileDigest(diffPath),
+      byteLength,
+      inventory: inventoryValue,
+      inventoryDigest,
+      sections,
+      anchorRanges: ranges,
+    });
+    let disposed = false;
+    return {
+      baseSha: input.baseSha,
+      headSha: input.headSha,
+      mergeBaseSha,
+      baseSnapshot,
+      controllerRepositoryPath: repositoryPath,
+      workspacePath,
+      diff: store,
+      snapshotFiles: snapshot.files,
+      changedPathsSincePriorHead,
+      omissions: [
+        ...snapshot.omissions,
+        ...submodules.map((path) => ({ path, reason: "submodule_unavailable" as const })),
+      ],
+      dispose: () => {
+        if (disposed) return;
+        disposed = true;
+        rmSync(root, { recursive: true, force: true });
+      },
+    };
+  } catch (error) {
+    rmSync(root, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+async function materializeSnapshot(input: {
+  readonly sha: string;
+  readonly knownSecrets: readonly string[];
+  readonly signal: AbortSignal;
+  readonly acquire: (
+    repositoryPath: string,
+    root: string,
+    ephemeralSecrets: string[],
+  ) => Promise<void>;
+}): Promise<GitSnapshotSource> {
+  assertObjectId(input.sha, "snapshot SHA");
+  const root = createAnalysisSnapshotDirectory("grom-git-snapshot-");
+  chmodSync(root, 0o700);
+  try {
+    const repositoryPath = await initializeBareRepository(root, input.signal);
+    const ephemeralSecrets: string[] = [];
+    await input.acquire(repositoryPath, root, ephemeralSecrets);
+    const resolved = await git(repositoryPath, ["rev-parse", "refs/grom/head^{commit}"], {
+      signal: input.signal,
+    });
+    if (resolved.trim() !== input.sha) {
+      throw new Error("fetched Git snapshot does not match GitHub authority");
+    }
+    const workspacePath = join(root, "workspace");
+    await git(
+      repositoryPath,
+      ["worktree", "add", "--detach", "--force", workspacePath, input.sha],
+      { signal: input.signal },
+    );
+    const gitPointer = join(workspacePath, ".git");
+    if (!lstatSync(gitPointer).isFile()) throw new Error("exact-SHA worktree identity is invalid");
+    rmSync(gitPointer, { force: true });
+    chmodSync(workspacePath, 0o755);
+    scanWorkspace(workspacePath, [...input.knownSecrets, ...ephemeralSecrets]);
+    const sourcesAdvisory = readLocalSourcesAdvisory(workspacePath);
+    let disposed = false;
+    return {
+      sha: input.sha,
+      workspacePath,
+      ...(sourcesAdvisory === undefined ? {} : { sourcesAdvisory }),
+      dispose: () => {
+        if (disposed) return;
+        disposed = true;
+        rmSync(root, { recursive: true, force: true });
+      },
+    };
+  } catch (error) {
+    rmSync(root, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+export async function createLocalGitReviewSource(input: {
+  readonly repositoryPath: string;
+  readonly baseSha: string;
+  readonly headSha: string;
+  readonly priorHeadSha?: string;
+  readonly knownSecrets?: readonly string[];
+  readonly signal?: AbortSignal;
+}): Promise<GitReviewSource> {
+  const sourcePath = realpathSync(input.repositoryPath);
+  if (!statSync(sourcePath).isDirectory()) throw new Error("local Git source is invalid");
+  const signal = input.signal ?? new AbortController().signal;
+  return await materializeSource({
+    baseSha: input.baseSha,
+    headSha: input.headSha,
+    ...(input.priorHeadSha === undefined ? {} : { priorHeadSha: input.priorHeadSha }),
+    knownSecrets: input.knownSecrets ?? [],
+    signal,
+    acquire: async (repositoryPath, root) => {
+      await git(
+        repositoryPath,
+        [
+          "fetch",
+          "--no-tags",
+          "--force",
+          "--no-recurse-submodules",
+          sourcePath,
+          `+${input.baseSha}:refs/grom/base`,
+          `+${input.headSha}:refs/grom/head`,
+        ],
+        { env: gitEnvironment(root), signal },
+      );
+      if (input.priorHeadSha === undefined) return;
+      await git(
+        repositoryPath,
+        [
+          "fetch",
+          "--no-tags",
+          "--force",
+          "--no-recurse-submodules",
+          sourcePath,
+          `+${input.priorHeadSha}:refs/grom/prior-head`,
+        ],
+        { env: gitEnvironment(root), signal },
+      ).catch(() => "");
+    },
+  });
+}
+
+export function createGitHubGitReviewSourceFactory(input: {
+  readonly tokenProvider: GitHubInstallationTokenProvider;
+}): GitReviewSourceFactory {
+  return async (request) => {
+    if (!repositoryCoordinate.test(request.owner) || !repositoryCoordinate.test(request.name)) {
+      throw new Error("GitHub repository coordinates are invalid");
+    }
+    if (!Number.isSafeInteger(request.pullRequestNumber) || request.pullRequestNumber < 1) {
+      throw new Error("GitHub pull request number is invalid");
+    }
+    if (
+      request.baseRef.length === 0 ||
+      request.baseRef.length > 255 ||
+      request.baseRef.startsWith("-") ||
+      request.baseRef.includes("..") ||
+      request.baseRef.includes("@{") ||
+      /[\0-\x20~^:?*[\\]/u.test(request.baseRef)
+    ) {
+      throw new Error("GitHub base ref is invalid");
+    }
+    return await materializeSource({
+      baseSha: request.baseSha,
+      headSha: request.headSha,
+      ...(request.priorHeadSha === undefined ? {} : { priorHeadSha: request.priorHeadSha }),
+      knownSecrets: request.knownSecrets,
+      signal: request.signal,
+      acquire: async (repositoryPath, root, ephemeralSecrets) => {
+        const token = await input.tokenProvider.getToken();
+        if (!["read", "write"].includes(token.permissions.contents ?? "")) {
+          throw new Error("GitHub contents permission is unavailable");
+        }
+        ephemeralSecrets.push(token.token);
+        const credentialsPath = join(root, "git-credentials");
+        writeFileSync(
+          credentialsPath,
+          `https://x-access-token:${encodeURIComponent(token.token)}@github.com/${request.owner}/${request.name}.git\n`,
+          { mode: 0o600, flag: "wx" },
+        );
+        try {
+          const url = `https://github.com/${request.owner}/${request.name}.git`;
+          const credentials = [
+            "-c",
+            `credential.helper=store --file=${credentialsPath}`,
+            "-c",
+            "credential.useHttpPath=true",
+          ];
+          await git(
+            repositoryPath,
+            [
+              ...credentials,
+              "fetch",
+              "--no-tags",
+              "--force",
+              "--no-recurse-submodules",
+              url,
+              `+${request.baseSha}:refs/grom/base`,
+              `+refs/pull/${String(request.pullRequestNumber)}/head:refs/grom/head`,
+            ],
+            { env: gitEnvironment(root) },
+          );
+          if (request.priorHeadSha !== undefined) {
+            await git(
+              repositoryPath,
+              [
+                ...credentials,
+                "fetch",
+                "--no-tags",
+                "--force",
+                "--no-recurse-submodules",
+                url,
+                `+${request.priorHeadSha}:refs/grom/prior-head`,
+              ],
+              { env: gitEnvironment(root) },
+            ).catch(() => "");
+          }
+        } finally {
+          rmSync(credentialsPath, { force: true });
+        }
+        if ((await git(repositoryPath, ["remote"], { env: gitEnvironment(root) })).trim() !== "") {
+          throw new Error("controller Git repository retained a remote");
+        }
+      },
+    });
+  };
+}
+
+export function createGitHubGitSnapshotSourceFactory(input: {
+  readonly tokenProvider: GitHubInstallationTokenProvider;
+}): GitSnapshotSourceFactory {
+  return async (request) => {
+    if (!repositoryCoordinate.test(request.owner) || !repositoryCoordinate.test(request.name)) {
+      throw new Error("GitHub repository coordinates are invalid");
+    }
+    return await materializeSnapshot({
+      sha: request.sha,
+      knownSecrets: request.knownSecrets,
+      signal: request.signal,
+      acquire: async (repositoryPath, root, ephemeralSecrets) => {
+        const token = await input.tokenProvider.getToken();
+        if (!["read", "write"].includes(token.permissions.contents ?? "")) {
+          throw new Error("GitHub contents permission is unavailable");
+        }
+        ephemeralSecrets.push(token.token);
+        const credentialsPath = join(root, "git-credentials");
+        writeFileSync(
+          credentialsPath,
+          `https://x-access-token:${encodeURIComponent(token.token)}@github.com/${request.owner}/${request.name}.git\n`,
+          { mode: 0o600, flag: "wx" },
+        );
+        try {
+          const url = `https://github.com/${request.owner}/${request.name}.git`;
+          await git(
+            repositoryPath,
+            [
+              "-c",
+              `credential.helper=store --file=${credentialsPath}`,
+              "-c",
+              "credential.useHttpPath=true",
+              "fetch",
+              "--no-tags",
+              "--force",
+              "--no-recurse-submodules",
+              url,
+              `+${request.sha}:refs/grom/base`,
+              `+${request.sha}:refs/grom/head`,
+            ],
+            { env: gitEnvironment(root), signal: request.signal },
+          );
+        } finally {
+          rmSync(credentialsPath, { force: true });
+        }
+        if ((await git(repositoryPath, ["remote"], { env: gitEnvironment(root) })).trim() !== "") {
+          throw new Error("controller Git repository retained a remote");
+        }
+      },
+    });
+  };
+}

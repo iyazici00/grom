@@ -1,0 +1,10 @@
+{
+  "schema_version": "issue-analysis.v1",
+  "disposition": "ready_for_specification",
+  "title": "Issue analysis",
+  "summary": "The issue is ready for a specification.",
+  "direction": ["Preserve the existing durable boundary."],
+  "evidence_refs": ["src/live-issue-triage-processor.ts"],
+  "unknowns": [],
+  "metadata": { "labels": [] }
+}

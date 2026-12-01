@@ -1,0 +1,54 @@
+name: Bug Report
+description: Report a defect in GROM coordinator, sandboxing, CLI, or review behavior
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please ensure you do **not** include secrets, private keys, or sensitive repository payloads. For security vulnerabilities, use **GitHub Private Vulnerability Reporting** instead.
+  - type: input
+    id: version
+    attributes:
+      label: GROM Version / Commit SHA
+      placeholder: "e.g. 0.16.0 or git rev-parse HEAD"
+    validations:
+      required: true
+  - type: dropdown
+    id: provider
+    attributes:
+      label: Engine Provider
+      options:
+        - Codex
+        - Claude (gateway)
+        - Claude (subscription)
+        - Both / weighted routing
+        - N/A (CLI / Coordinator)
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: OS, Node.js & Docker Version
+      placeholder: "e.g. Ubuntu 24.04 x86_64, Node 24.21.0, Docker 29.1.3"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the unexpected behavior and affected workflow (review, triage, CLI, Docker).
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Redacted config / logs / doctor output
+      description: Paste sanitized `grom explain-config`, `grom doctor` output, or relevant JSONL error codes (`reasonCode`). Never paste `.pem` keys or webhook secrets.
+      render: text

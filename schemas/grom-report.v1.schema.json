@@ -1,0 +1,668 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:grom:schema:grom-report:v1",
+  "title": "GROM report v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "generated_at",
+    "window",
+    "deliveries",
+    "runs",
+    "latency_ms",
+    "usage",
+    "provider_usage",
+    "findings",
+    "publications",
+    "feedback",
+    "efficiency",
+    "phase_latency_ms",
+    "quota",
+    "failure_notices",
+    "usage_accounting",
+    "lifecycle",
+    "breakdown",
+    "warnings"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "grom-report.v1"
+    },
+    "generated_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "window": {
+      "$ref": "#/$defs/window"
+    },
+    "deliveries": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["total", "dispositions", "ignored_reasons", "github_actions"],
+      "properties": {
+        "total": {
+          "$ref": "#/$defs/count"
+        },
+        "dispositions": {
+          "$ref": "#/$defs/counts"
+        },
+        "ignored_reasons": {
+          "$ref": "#/$defs/counts"
+        },
+        "github_actions": {
+          "$ref": "#/$defs/counts"
+        }
+      }
+    },
+    "runs": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["total", "active", "outcomes"],
+      "properties": {
+        "total": {
+          "$ref": "#/$defs/count"
+        },
+        "active": {
+          "$ref": "#/$defs/count"
+        },
+        "outcomes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["workflow", "state", "outcome", "count"],
+            "properties": {
+              "workflow": {
+                "type": "string"
+              },
+              "state": {
+                "type": "string"
+              },
+              "outcome": {
+                "type": "string"
+              },
+              "count": {
+                "$ref": "#/$defs/count"
+              }
+            }
+          }
+        }
+      }
+    },
+    "latency_ms": {
+      "$ref": "#/$defs/legacyLatency"
+    },
+    "usage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "invocations",
+        "total_weighted_tokens",
+        "average_weighted_tokens",
+        "p95_weighted_tokens",
+        "total_tool_calls"
+      ],
+      "properties": {
+        "invocations": {
+          "$ref": "#/$defs/count"
+        },
+        "total_weighted_tokens": {
+          "$ref": "#/$defs/count"
+        },
+        "average_weighted_tokens": {
+          "$ref": "#/$defs/nullableCount"
+        },
+        "p95_weighted_tokens": {
+          "$ref": "#/$defs/nullableCount"
+        },
+        "total_tool_calls": {
+          "$ref": "#/$defs/count"
+        }
+      }
+    },
+    "provider_usage": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "provider",
+          "invocations",
+          "fallback_invocations",
+          "model_effort",
+          "routing_weights",
+          "weighted_tokens",
+          "uncached_input_tokens",
+          "cache_read_input_tokens",
+          "cache_write_input_tokens",
+          "output_tokens",
+          "reasoning_tokens",
+          "cache_ratio",
+          "ttft_ms",
+          "provider_duration_ms",
+          "wall_duration_ms",
+          "quota_before_percent",
+          "quota_after_percent",
+          "quota_delta_percent"
+        ],
+        "properties": {
+          "provider": {
+            "enum": ["codex", "claude"]
+          },
+          "invocations": {
+            "$ref": "#/$defs/count"
+          },
+          "fallback_invocations": {
+            "$ref": "#/$defs/count"
+          },
+          "model_effort": {
+            "$ref": "#/$defs/counts"
+          },
+          "routing_weights": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["codex", "claude"],
+            "properties": {
+              "codex": {
+                "$ref": "#/$defs/nullableCount"
+              },
+              "claude": {
+                "$ref": "#/$defs/nullableCount"
+              }
+            }
+          },
+          "weighted_tokens": {
+            "$ref": "#/$defs/count"
+          },
+          "uncached_input_tokens": {
+            "$ref": "#/$defs/nullableCount"
+          },
+          "cache_read_input_tokens": {
+            "$ref": "#/$defs/nullableCount"
+          },
+          "cache_write_input_tokens": {
+            "$ref": "#/$defs/nullableCount"
+          },
+          "output_tokens": {
+            "$ref": "#/$defs/nullableCount"
+          },
+          "reasoning_tokens": {
+            "$ref": "#/$defs/nullableCount"
+          },
+          "cache_ratio": {
+            "type": ["number", "null"],
+            "minimum": 0,
+            "maximum": 1
+          },
+          "ttft_ms": {
+            "$ref": "#/$defs/latency"
+          },
+          "provider_duration_ms": {
+            "$ref": "#/$defs/latency"
+          },
+          "wall_duration_ms": {
+            "$ref": "#/$defs/latency"
+          },
+          "quota_before_percent": {
+            "type": ["number", "null"],
+            "minimum": 0
+          },
+          "quota_after_percent": {
+            "type": ["number", "null"],
+            "minimum": 0
+          },
+          "quota_delta_percent": {
+            "type": ["number", "null"]
+          }
+        }
+      }
+    },
+    "findings": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["total", "inline", "severity", "category", "evidence", "lifecycle"],
+      "properties": {
+        "total": {
+          "$ref": "#/$defs/count"
+        },
+        "inline": {
+          "$ref": "#/$defs/count"
+        },
+        "severity": {
+          "$ref": "#/$defs/counts"
+        },
+        "category": {
+          "$ref": "#/$defs/counts"
+        },
+        "evidence": {
+          "$ref": "#/$defs/counts"
+        },
+        "lifecycle": {
+          "$ref": "#/$defs/counts"
+        }
+      }
+    },
+    "publications": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["total", "success", "failure", "attempts", "authority_failures", "artifacts"],
+      "properties": {
+        "total": {
+          "$ref": "#/$defs/count"
+        },
+        "success": {
+          "$ref": "#/$defs/count"
+        },
+        "failure": {
+          "$ref": "#/$defs/count"
+        },
+        "attempts": {
+          "$ref": "#/$defs/count"
+        },
+        "authority_failures": {
+          "$ref": "#/$defs/count"
+        },
+        "artifacts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "kind",
+              "github_artifact_id",
+              "run_id",
+              "subject_number",
+              "exact_head",
+              "state"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string"
+              },
+              "github_artifact_id": {
+                "type": ["string", "null"]
+              },
+              "run_id": {
+                "type": "string"
+              },
+              "subject_number": {
+                "$ref": "#/$defs/count"
+              },
+              "exact_head": {
+                "type": "string"
+              },
+              "state": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    },
+    "feedback": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "useful", "false_positive", "unclear", "unclassified"],
+      "properties": {
+        "status": {
+          "enum": ["not_refreshed", "available", "unavailable"]
+        },
+        "useful": {
+          "$ref": "#/$defs/count"
+        },
+        "false_positive": {
+          "$ref": "#/$defs/count"
+        },
+        "unclear": {
+          "$ref": "#/$defs/count"
+        },
+        "unclassified": {
+          "$ref": "#/$defs/count"
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 64
+        }
+      }
+    },
+    "efficiency": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "instance",
+        "deliveries",
+        "batches",
+        "invocations",
+        "deliveries_per_invocation",
+        "avoided_invocations"
+      ],
+      "properties": {
+        "instance": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "deliveries": {
+          "$ref": "#/$defs/count"
+        },
+        "batches": {
+          "$ref": "#/$defs/count"
+        },
+        "invocations": {
+          "$ref": "#/$defs/count"
+        },
+        "deliveries_per_invocation": {
+          "type": ["number", "null"],
+          "minimum": 0
+        },
+        "avoided_invocations": {
+          "$ref": "#/$defs/counts"
+        }
+      }
+    },
+    "phase_latency_ms": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["debounce", "queue", "context", "model", "validation", "publication", "total"],
+      "properties": {
+        "debounce": {
+          "$ref": "#/$defs/latency"
+        },
+        "queue": {
+          "$ref": "#/$defs/latency"
+        },
+        "context": {
+          "$ref": "#/$defs/latency"
+        },
+        "model": {
+          "$ref": "#/$defs/latency"
+        },
+        "validation": {
+          "$ref": "#/$defs/latency"
+        },
+        "publication": {
+          "$ref": "#/$defs/latency"
+        },
+        "total": {
+          "$ref": "#/$defs/latency"
+        }
+      }
+    },
+    "quota": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["observations", "visibility", "provider_limit_reached", "fallback_reasons"],
+      "properties": {
+        "observations": {
+          "$ref": "#/$defs/count"
+        },
+        "visibility": {
+          "$ref": "#/$defs/counts"
+        },
+        "provider_limit_reached": {
+          "$ref": "#/$defs/count"
+        },
+        "fallback_reasons": {
+          "$ref": "#/$defs/counts"
+        }
+      }
+    },
+    "failure_notices": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Failure notice telemetry. events counts transitions inside the report window; current is a point-in-time snapshot of canonical rows taken at as_of.",
+      "required": ["events", "current"],
+      "properties": {
+        "events": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["planned", "fresh_plans", "activated", "resolved", "publish_failed"],
+          "properties": {
+            "planned": {
+              "$ref": "#/$defs/count",
+              "description": "Planned events recorded inside the window."
+            },
+            "fresh_plans": {
+              "$ref": "#/$defs/count",
+              "description": "Mutation attempts recorded by planned events inside the window; a freshly planned notice contributes 1 and a recovery-deferred plan contributes 0."
+            },
+            "activated": {
+              "$ref": "#/$defs/count",
+              "description": "Activated events recorded inside the window."
+            },
+            "resolved": {
+              "$ref": "#/$defs/count",
+              "description": "Resolved events recorded inside the window."
+            },
+            "publish_failed": {
+              "$ref": "#/$defs/count",
+              "description": "Publish-failure events recorded inside the window."
+            }
+          }
+        },
+        "current": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Snapshot of run_status_comments, one row per subject. Deliberately not filtered by the report window: a canonical row has no interval semantics.",
+          "required": [
+            "planned",
+            "open",
+            "resolved",
+            "publish_failed",
+            "subjects",
+            "mutation_attempts",
+            "as_of"
+          ],
+          "properties": {
+            "planned": {
+              "$ref": "#/$defs/count",
+              "description": "Subjects whose canonical row is planned."
+            },
+            "open": {
+              "$ref": "#/$defs/count",
+              "description": "Subjects whose canonical row is active."
+            },
+            "resolved": {
+              "$ref": "#/$defs/count",
+              "description": "Subjects whose canonical row is resolved."
+            },
+            "publish_failed": {
+              "$ref": "#/$defs/count",
+              "description": "Subjects whose canonical row is publish_failed."
+            },
+            "subjects": {
+              "$ref": "#/$defs/count",
+              "description": "Canonical rows in total."
+            },
+            "mutation_attempts": {
+              "$ref": "#/$defs/count",
+              "description": "Cumulative mutation attempts across all canonical rows."
+            },
+            "as_of": {
+              "type": "string",
+              "format": "date-time",
+              "description": "Observation instant of the snapshot; equals window.until."
+            }
+          }
+        }
+      }
+    },
+    "usage_accounting": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "productive_weighted_tokens",
+        "measured_unpublished_weighted_tokens",
+        "measured_cancelled_weighted_tokens",
+        "cancelled_unknown"
+      ],
+      "properties": {
+        "productive_weighted_tokens": {
+          "$ref": "#/$defs/count"
+        },
+        "measured_unpublished_weighted_tokens": {
+          "$ref": "#/$defs/count"
+        },
+        "measured_cancelled_weighted_tokens": {
+          "$ref": "#/$defs/count"
+        },
+        "cancelled_unknown": {
+          "$ref": "#/$defs/count"
+        }
+      }
+    },
+    "lifecycle": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["event", "action", "reason", "count"],
+        "properties": {
+          "event": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "count": {
+            "$ref": "#/$defs/count"
+          }
+        }
+      }
+    },
+    "breakdown": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "instance",
+          "repository_id",
+          "workflow",
+          "runs",
+          "invocations",
+          "weighted_tokens"
+        ],
+        "properties": {
+          "instance": {
+            "type": "string"
+          },
+          "repository_id": {
+            "type": "string"
+          },
+          "workflow": {
+            "type": "string"
+          },
+          "runs": {
+            "$ref": "#/$defs/count"
+          },
+          "invocations": {
+            "$ref": "#/$defs/count"
+          },
+          "weighted_tokens": {
+            "$ref": "#/$defs/count"
+          }
+        }
+      }
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["code"],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "count": {
+            "$ref": "#/$defs/count"
+          },
+          "bytes": {
+            "$ref": "#/$defs/count"
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "nullableCount": {
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "counts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["key", "count"],
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "count": {
+            "$ref": "#/$defs/count"
+          }
+        }
+      }
+    },
+    "latency": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["count", "p50", "p95", "max"],
+      "properties": {
+        "count": {
+          "$ref": "#/$defs/count"
+        },
+        "p50": {
+          "$ref": "#/$defs/nullableCount"
+        },
+        "p95": {
+          "$ref": "#/$defs/nullableCount"
+        },
+        "max": {
+          "$ref": "#/$defs/nullableCount"
+        }
+      }
+    },
+    "legacyLatency": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["delivery_to_completion", "model"],
+      "properties": {
+        "delivery_to_completion": {
+          "$ref": "#/$defs/latency"
+        },
+        "model": {
+          "$ref": "#/$defs/latency"
+        }
+      }
+    },
+    "window": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["since", "until", "duration_ms"],
+      "properties": {
+        "since": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "until": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "duration_ms": {
+          "$ref": "#/$defs/count"
+        }
+      }
+    }
+  }
+}

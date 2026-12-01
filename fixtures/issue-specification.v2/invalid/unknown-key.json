@@ -1,0 +1,13 @@
+{
+  "schema_version": "issue-specification.v2",
+  "state": "needs_human",
+  "goal": "Choose behavior.",
+  "non_goals": [],
+  "plan": [],
+  "acceptance": [],
+  "validation": [],
+  "risks": [],
+  "open_decisions": ["Which behavior is intended?"],
+  "evidence_refs": [],
+  "unexpected": true
+}

@@ -1,0 +1,1098 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readdirSync, readFileSync } from "node:fs";
+import { join, relative, resolve } from "node:path";
+import test from "node:test";
+import {
+  analysisContainerMemoryBytes,
+  analysisContainerProcessFloorBytes,
+  analysisContainerTmpBytes,
+  maxAnalysisWorkspaceBytes,
+} from "./analysis-container.js";
+import { AGENTIC_TOOL_REGISTRY } from "./engines/contract.js";
+import { requestTerminalOutcomes } from "./request-terminal-status.js";
+
+function sourceFiles(directory: string): string[] {
+  return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
+    const path = join(directory, entry.name);
+    return entry.isDirectory() ? sourceFiles(path) : path.endsWith(".ts") ? [path] : [];
+  });
+}
+
+test("every maintained source module is reachable from a current executable or test root", () => {
+  const modules = sourceFiles("src").filter(
+    (path) => !path.endsWith(".test.ts") && !path.endsWith("test-helper.ts"),
+  );
+  const moduleSet = new Set(modules.map((path) => resolve(path)));
+  const dependencies = new Map<string, string[]>();
+  for (const path of modules) {
+    const imported = [
+      ...readFileSync(path, "utf8").matchAll(/(?:from\s+|import\s*\()["'](\.{1,2}\/[^"']+)["']/gu),
+    ]
+      .map((match) => match[1])
+      .filter((specifier): specifier is string => specifier !== undefined)
+      .map((specifier) =>
+        resolve(join(relative(".", path), "..", specifier.replace(/\.js$/u, ".ts"))),
+      )
+      .filter((dependency) => moduleSet.has(dependency));
+    dependencies.set(resolve(path), imported);
+  }
+
+  const roots = [
+    "src/cli.ts",
+    "src/engines/claude-auth-runner.ts",
+    "src/engines/claude-review-entry.ts",
+    "src/engines/fixture-engine.ts",
+    "src/review-eval.ts",
+  ].map((path) => resolve(path));
+  const reached = new Set<string>();
+  const visit = (path: string): void => {
+    if (reached.has(path)) return;
+    reached.add(path);
+    for (const dependency of dependencies.get(path) ?? []) visit(dependency);
+  };
+  for (const root of roots) visit(root);
+
+  assert.deepEqual(
+    modules
+      .map((path) => resolve(path))
+      .filter((path) => !reached.has(path))
+      .map((path) => relative(".", path)),
+    [],
+  );
+  assert.match(readFileSync("package.json", "utf8"), /"grom": "dist\/cli\.js"/u);
+  const claudeDockerfile = readFileSync("docker/claude.Dockerfile", "utf8");
+  for (const root of roots.slice(1, 3)) {
+    assert.match(
+      claudeDockerfile,
+      new RegExp(relative(resolve("src/engines"), root).replace(/\.ts$/u, "\\.js")),
+    );
+  }
+  assert.match(readFileSync("src/review-delivery.test-helper.ts", "utf8"), /fixture-engine\.js/u);
+  assert.match(readFileSync("scripts/local-stand.mjs", "utf8"), /dist\/review-eval\.js/u);
+  assert.match(readFileSync("scripts/local-stand.mjs", "utf8"), /\.\/local-stand-snapshot\.mjs/u);
+});
+
+test("retired automatic implementation has no active source or packaged contract", () => {
+  const runtime = sourceFiles("src")
+    .filter((path) => !path.endsWith(".test.ts") && path !== "src/storage/migrations.ts")
+    .map((path) => readFileSync(path, "utf8"))
+    .join("\n");
+  const packaged = [
+    "package.json",
+    "Dockerfile",
+    "docker/codex.Dockerfile",
+    "docker/claude.Dockerfile",
+    "schemas/grom-config.v1.schema.json",
+  ]
+    .map((path) => readFileSync(path, "utf8"))
+    .join("\n");
+  for (const retired of [
+    "issue_implementation",
+    "issue-implementation",
+    "issue-specification.v1",
+    "specification_approvals",
+    "specification_executions",
+    "specification_execution_outbox",
+    "spec_linked_pull_requests",
+    "review_analysis_runs",
+    "review_analysis_stages",
+    "review_analysis_stage_edges",
+    "model_invocation_capacity_holds",
+    "miss_candidates",
+    "coverage_json",
+    "coverage_digest",
+    "triage_v2_results",
+    "specification_outbox",
+    "specification_events",
+    "issue_delivery_states",
+    "dismiss_replace",
+    "requiredCiCheckIds",
+    "humanReviewSensitiveAreaIds",
+    "alwaysRequireHuman",
+    "selected_revision",
+    "engine_adapter",
+    "terminal_response_digest",
+    "/grom spec approve",
+    "/grom finding",
+    "GROM_VALIDATION_IMAGE",
+    "node-validation",
+  ]) {
+    assert.equal(runtime.includes(retired), false, retired);
+    assert.equal(packaged.includes(retired), false, retired);
+  }
+});
+
+test("retired second-plane paths never return to runtime, docs, or tests", () => {
+  const scanned = [
+    ...sourceFiles("src").filter((path) => path !== "src/architecture.test.ts"),
+    "scripts/local-stand.mjs",
+    "CONSTITUTION.md",
+    "AGENTS.md",
+    "docs/product/review-invariants.md",
+    "docs/product/request-lifecycle.md",
+    "docs/product/issue-flow.md",
+  ]
+    .map((path) => readFileSync(path, "utf8"))
+    .join("\n");
+  for (const banned of [
+    "grom-successor:",
+    "supersedeStaleRunWithSuccessor",
+    "enqueueRunSuccessor",
+    "successor_chain_capped",
+    "abortedWithoutSuccessor",
+    "orphanSuccessorState",
+    "manualEligibleStale",
+    "repairReviewReferences",
+    "reviewReferenceRepairInstructions",
+    "reviewReferenceRepairTarget",
+    "reviewReferenceViolations",
+    "review-repair",
+    "maxWeightedTokens / 4",
+    "correctionPass",
+  ]) {
+    assert.equal(scanned.includes(banned), false, banned);
+  }
+});
+
+test("cache hit ratio has a single semantics owner", () => {
+  const contract = readFileSync("src/engines/contract.ts", "utf8");
+  assert.match(contract, /export function cacheHitRatio/u);
+  for (const path of ["src/serve.ts", "src/storage/report-storage.ts"]) {
+    const source = readFileSync(path, "utf8");
+    assert.match(source, /cacheHitRatio\(/u);
+    assert.doesNotMatch(source, /cacheWriteInputTokens \?\? 0/u);
+  }
+});
+
+test("SQLite capability stays inside the storage implementation boundary", () => {
+  const violations = sourceFiles("src")
+    .filter((path) => !path.endsWith(".test.ts"))
+    .filter((path) => readFileSync(path, "utf8").includes("better-sqlite3"))
+    .map((path) => relative(".", path))
+    .filter((path) => !path.startsWith("src/storage/"));
+  assert.deepEqual(violations, []);
+  assert.equal(readFileSync("src/storage/repository.ts", "utf8").includes("better-sqlite3"), false);
+});
+
+// The "Agent" signature is GROM's statement about run authorship and must never come from
+// a model-authored field: the provider is derived from the verified `adapter`.
+test("the review agent signature never reads the model-authored provider field", () => {
+  const source = readFileSync("src/review-renderer.ts", "utf8");
+  assert.equal(source.includes("engine.provider"), false);
+});
+
+test("log record contract stays free of filesystem capability", () => {
+  const source = readFileSync("src/logger.ts", "utf8");
+  assert.equal(source.includes("node:fs"), false);
+  assert.equal(source.includes("node:path"), false);
+});
+
+test("durable log writing lives behind a single sink module", () => {
+  const violations = sourceFiles("src")
+    .filter((path) => !path.endsWith(".test.ts"))
+    .filter((path) => {
+      const source = readFileSync(path, "utf8");
+      return source.includes("writeSync") || source.includes("renameSync");
+    })
+    .map((path) => relative(".", path))
+    .filter((path) => path !== "src/log-sink.ts");
+  assert.deepEqual(violations, []);
+});
+
+// Cleanup removes everything found under the snapshot parent directory, while the writer lock
+// only proves exclusivity over the database file: any snapshot created before the lock may be swept.
+test("the snapshot sweep runs under the writer lock before any snapshot of this process", () => {
+  const source = readFileSync("src/serve.ts", "utf8");
+  const writerLock = source.indexOf("openCoordinatorRepository(");
+  const sweep = source.indexOf("sweepAbandonedSnapshots()");
+  const ownSnapshot = source.indexOf("createAnalysisSnapshotDirectory(");
+  assert.ok(writerLock > 0);
+  assert.ok(writerLock < sweep);
+  assert.ok(sweep < ownSnapshot);
+  assert.equal(source.split("createAnalysisSnapshotDirectory(").length - 1, 1);
+});
+
+// A subject moves across pool processors, so "outcome already reported" must be pool-wide shared
+// state rather than per-instance state; otherwise a single run emits `run.terminal` from each worker.
+test("review processors of one pool share subject reservations and reported terminals", () => {
+  const source = readFileSync("src/serve.ts", "utf8");
+  const construction = source.slice(
+    source.indexOf("const reviewProcessors = Array.from("),
+    source.indexOf("const processPendingReviews"),
+  );
+  assert.ok(construction.includes("new LiveReviewProcessor("));
+  assert.match(construction, /subjectReservations: reviewSubjectReservations/u);
+  assert.match(construction, /reportedTerminals: reviewReportedTerminals/u);
+});
+
+test("coordinator writer lock has no platform-specific executable dependency", () => {
+  const source = readFileSync("src/storage/sqlite-repository.ts", "utf8");
+  assert.equal(source.includes("node:child_process"), false);
+  assert.equal(source.includes('"flock"'), false);
+  assert.equal(source.includes("BEGIN IMMEDIATE"), true);
+});
+
+test("fixture engine source imports no credential, GitHub transport, or network API", () => {
+  const source = readFileSync("src/engines/fixture-engine.ts", "utf8");
+  for (const forbidden of [
+    "process.env",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "GITHUB_APP_PRIVATE_KEY",
+    "fetch(",
+    "node:http",
+    "node:https",
+    "octokit",
+    "github",
+  ]) {
+    assert.equal(source.toLowerCase().includes(forbidden.toLowerCase()), false, forbidden);
+  }
+});
+
+test("coordinator core depends on the provider-neutral adapter boundary", () => {
+  const violations = sourceFiles("src")
+    .filter((path) => !path.endsWith(".test.ts"))
+    .filter((path) => !path.startsWith("src/engines/"))
+    .filter((path) => path !== "src/serve.ts" && path !== "src/operator.ts")
+    .filter((path) => {
+      const source = readFileSync(path, "utf8");
+      return (
+        source.includes("codex-subscription-engine") ||
+        source.includes("claude-subscription-engine")
+      );
+    })
+    .map((path) => relative(".", path));
+  assert.deepEqual(violations, []);
+});
+
+test("issue analysis and specification have one direct typed agentic boundary", () => {
+  const contract = readFileSync("src/engines/contract.ts", "utf8");
+  const codexDockerfile = readFileSync("docker/codex.Dockerfile", "utf8");
+  const claudeDockerfile = readFileSync("docker/claude.Dockerfile", "utf8");
+  for (const removed of ["triage_json", "issue_specification_json"]) {
+    assert.equal(contract.includes(removed), false, removed);
+  }
+  assert.doesNotMatch(codexDockerfile, /codex-(triage|issue-specification)-envelope/u);
+  assert.doesNotMatch(claudeDockerfile, /codex-(triage|issue-specification)-envelope/u);
+  for (const path of [
+    "src/engines/codex-subscription-engine.ts",
+    "src/engines/claude-subscription-engine.ts",
+  ]) {
+    const source = readFileSync(path, "utf8");
+    assert.match(source, /issueAnalysisInstructions/u, path);
+    assert.match(source, /canonicalIssueAnalysisOutputSchema/u, path);
+    assert.match(source, /canonicalIssueSpecificationOutputSchema/u, path);
+  }
+});
+
+test("content write permission belongs exclusively to the own-thread resolution token", () => {
+  const writers = sourceFiles("src")
+    .filter((path) => !path.endsWith(".test.ts"))
+    .filter((path) => readFileSync(path, "utf8").includes('contents: "write"'))
+    .map((path) => relative(".", path));
+  assert.deepEqual(writers, ["src/operator.ts", "src/serve.ts"]);
+  const operator = readFileSync("src/operator.ts", "utf8");
+  assert.equal(operator.split('contents: "write"').length, 2);
+  assert.match(operator, /requiredPermissions[^}]+contents: "write"/u);
+  const serve = readFileSync("src/serve.ts", "utf8");
+  assert.equal(serve.split('contents: "write"').length, 2);
+  const provider = serve.slice(
+    serve.indexOf("const threadResolveTokenProvider = "),
+    serve.indexOf("const threadResolveApi = "),
+  );
+  assert.ok(provider.includes('contents: "write"'));
+  assert.equal(serve.split("threadResolveApi").length, 3);
+  assert.match(serve, /threadResolveApi,\n/u);
+  const processor = readFileSync("src/live-review-processor.ts", "utf8");
+  assert.equal(processor.split("this.#threadResolveApi").length, 3);
+  assert.match(processor, /resolveClosedFindingThreads\(this\.#threadResolveApi, /u);
+});
+
+test("only the Size-only adapter can mutate project metadata", () => {
+  const violations = sourceFiles("src")
+    .filter((path) => !path.endsWith(".test.ts"))
+    .filter((path) => path !== "src/project-size.ts")
+    .filter((path) => {
+      const source = readFileSync(path, "utf8");
+      return (
+        source.includes("updateProjectV2ItemFieldValue") ||
+        source.includes("issue_metadata_outbox") ||
+        source.includes('kind: "set_assignees"')
+      );
+    })
+    .map((path) => relative(".", path));
+  assert.deepEqual(violations, []);
+  const adapter = readFileSync("src/project-size.ts", "utf8");
+  assert.ok(adapter.includes("updateProjectV2ItemFieldValue"));
+  assert.equal(adapter.includes("set_assignees"), false);
+  assert.equal(adapter.includes("addLabels"), false);
+  assert.equal(adapter.includes("Priority"), false);
+  assert.equal(adapter.includes("Status"), false);
+});
+
+test("failure notice writers keep fresh-plan accounting at exactly one mutation attempt", () => {
+  const source = readFileSync("src/storage/sqlite-repository.ts", "utf8");
+  const attempts = [
+    ...source.matchAll(/INSERT INTO run_status_comment_events[\s\S]{0,240}?\) VALUES \(([^)]*)\)/g),
+  ]
+    .map((match) =>
+      String(match[1])
+        .split(",")
+        .map((value) => value.trim()),
+    )
+    .map((values) => ({ event: values[5], attempts: values[7] }));
+  assert.deepEqual(attempts, [
+    { event: "'planned'", attempts: "1" },
+    { event: "?", attempts: "0" },
+    { event: "'publish_failed'", attempts: "0" },
+  ]);
+  assert.match(
+    source,
+    /lease_expires_at_ms = excluded\.lease_expires_at_ms,\s+mutation_attempts = 1/u,
+  );
+  assert.match(source, /mutation_attempts = mutation_attempts \+ 1/u);
+});
+
+test("machine-readable reason codes never fall back to the error class name", () => {
+  const violations = sourceFiles("src")
+    .filter((path) => !path.endsWith(".test.ts"))
+    .filter((path) =>
+      /(reasonCode|failureCode|failure_code)[^\n]*error\.name/.test(readFileSync(path, "utf8")),
+    )
+    .map((path) => relative(".", path));
+  assert.deepEqual(violations, []);
+});
+
+test("the live processor hands exact-base instructions to the review delivery", () => {
+  const source = readFileSync("src/live-review-processor.ts", "utf8");
+  assert.match(
+    source,
+    /instructions: reviewInstructions,/u,
+    "without them the citation index is empty and every policy finding is removed as uncited",
+  );
+  assert.match(source, /environment\.instructionManifest\.entries\.map/u);
+
+  const delivery = readFileSync("src/review-delivery.ts", "utf8");
+  assert.doesNotMatch(source, /fixture/u);
+  assert.doesNotMatch(delivery, /FixtureReview|fixture-engine|FakeGitHub/u);
+});
+
+test("review feedback reactions never become semantic suppression", () => {
+  const runtime = sourceFiles("src")
+    .filter((path) => !path.endsWith(".test.ts"))
+    .map((path) => readFileSync(path, "utf8"))
+    .join("\n");
+  for (const retired of [
+    "rejected_findings",
+    "confirmed_false_positive",
+    "finding.suppressed_false_positive",
+    "matchSuppressedFinding",
+    "recordFindingDisposition",
+    "clearFindingDisposition",
+  ]) {
+    assert.equal(runtime.includes(retired), false, retired);
+  }
+  const currentRuntime = sourceFiles("src")
+    .filter((path) => !path.endsWith(".test.ts"))
+    .map((path) => readFileSync(path, "utf8"))
+    .join("\n");
+  assert.equal(currentRuntime.includes("suppressAuthorizedFalsePositives"), false);
+  assert.equal(
+    readFileSync("schemas/grom-config.v1.schema.json", "utf8").includes(
+      "suppressAuthorizedFalsePositives",
+    ),
+    false,
+  );
+  const feedback = readFileSync("src/github-review-feedback.ts", "utf8");
+  assert.match(
+    feedback,
+    /type FeedbackDisposition = "negative" \| "conflicting" \| "useful" \| "unclear"/u,
+  );
+  assert.doesNotMatch(feedback, /disposition: "accepted"|disposition: "false_positive"/u);
+});
+
+test("Claude container build is self-contained inside docker/claude.Dockerfile", () => {
+  const dockerfile = readFileSync("docker/claude.Dockerfile", "utf8");
+  const ignore = readFileSync(".dockerignore", "utf8")
+    .split("\n")
+    .map((line) => line.trim());
+  assert.equal(ignore.includes("dist"), true);
+  for (const requiredFile of [
+    "claude-output-channel.js",
+    "claude-auth-runner.js",
+    "claude-auth-status.js",
+    "claude-review-runner.js",
+    "claude-review-entry.js",
+  ]) {
+    assert.match(
+      dockerfile,
+      new RegExp(`COPY --from=build /opt/grom/dist/engines/${requiredFile}`, "u"),
+    );
+  }
+});
+
+test("Claude container runner stays blind to network, credentials, and repository broker", () => {
+  const runner = readFileSync("src/engines/claude-review-runner.ts", "utf8");
+  assert.match(runner, /settingSources: \[\]/u);
+  assert.match(runner, /strictMcpConfig: true/u);
+  assert.match(runner, /permissionMode: "dontAsk"/u);
+  assert.match(runner, /persistSession: false/u);
+  assert.doesNotMatch(runner, /process\.env/u);
+  assert.doesNotMatch(runner, /fetch\(|https?:\/\//u);
+  assert.doesNotMatch(runner, /repository-tool-broker/u);
+
+  const entry = readFileSync("src/engines/claude-review-entry.ts", "utf8");
+  assert.doesNotMatch(entry, /repository-tool-broker/u);
+  assert.doesNotMatch(entry, /process\.env/u);
+});
+
+test("hosted web remains a provider capability without controller network stack", () => {
+  const broker = readFileSync("src/repository-tool-broker.ts", "utf8");
+  for (const forbidden of [
+    "node:http",
+    "node:https",
+    "node:dns",
+    "cheerio",
+    "ipaddr",
+    "duckduckgo",
+    "brave.com",
+    "requestWeb",
+    "resolveHost",
+    "#fetchWeb",
+    "BRAVE_API_KEY",
+  ]) {
+    assert.doesNotMatch(broker, new RegExp(forbidden.replace(".", "\\."), "iu"), forbidden);
+  }
+  assert.doesNotMatch(broker, /name: "web_|tool === "web_"/u);
+  const packageManifest = readFileSync("package.json", "utf8");
+  assert.doesNotMatch(packageManifest, /"cheerio"|"ipaddr\.js"/u);
+
+  const codex = readFileSync("src/engines/codex-app-server-client.ts", "utf8");
+  assert.match(codex, /config: \{ web_search: "live" \}/u);
+  assert.match(codex, /item\.type === "webSearch"/u);
+  const claude = readFileSync("src/engines/claude-review-runner.ts", "utf8");
+  assert.match(claude, /\["WebSearch", "WebFetch"\]/u);
+  assert.match(claude, /permissionMode: "dontAsk"/u);
+  assert.doesNotMatch(claude, /fetch\(|node:https?|duckduckgo|brave\.com/iu);
+});
+
+test("unrecognized hosted web action is journaled without ever calling observeHostedWeb", () => {
+  const codex = readFileSync("src/engines/codex-app-server-client.ts", "utf8");
+  assert.match(codex, /tool: "web_unsupported"/u);
+  const branchStart = codex.indexOf("Unrecognized or malformed action");
+  const branchEnd = codex.indexOf("for (const event of events) {");
+  assert.ok(branchStart >= 0 && branchEnd > branchStart);
+  assert.doesNotMatch(codex.slice(branchStart, branchEnd), /observeHostedWeb\(/u);
+});
+
+test("agentic review keeps provider control and repository compute in separate containers", () => {
+  for (const path of ["src/engines/codex-agentic-review.ts", "src/engines/claude-agent-turn.ts"]) {
+    const driver = readFileSync(path, "utf8");
+    assert.match(driver, /snapshotPath: providerSnapshot/u, path);
+    assert.match(driver, /providerControlPlane:/u, path);
+    assert.doesNotMatch(driver, /writableWorkspace/u, path);
+    assert.doesNotMatch(driver, /new RepositoryToolBroker/u, path);
+  }
+
+  const runner = readFileSync("src/engines/agentic-review-runner.ts", "utf8");
+  assert.match(runner, /sourcePath: request\.snapshot\.path/u);
+  assert.doesNotMatch(runner, /sourcePath: request\.snapshot\.controllerRepositoryPath/u);
+  assert.match(runner, /new RepositoryToolBroker/u);
+  assert.doesNotMatch(runner, /providerControlPlane|openAnalysisContainerSession/u);
+
+  const processor = readFileSync("src/live-review-processor.ts", "utf8");
+  assert.doesNotMatch(processor, /maxToolCalls/u);
+  assert.match(processor, /workflow: "pull_request_review"/u);
+  const codexClient = readFileSync("src/engines/codex-app-server-client.ts", "utf8");
+  assert.doesNotMatch(codexClient, /cyclicalToolCalls|toolSignatures/u);
+
+  const stand = readFileSync("scripts/local-stand.mjs", "utf8");
+  assert.match(stand, /GROM_STAND_CODEX_IMAGE/u);
+  assert.match(stand, /GROM_STAND_COMPUTE_IMAGE/u);
+  assert.match(stand, /model: environment\.config\.engine\.providers\.codex\.models\.review/u);
+  assert.match(stand, /effort: environment\.config\.engine\.providers\.codex\.effort\.review/u);
+  assert.match(stand, /outputContractVersion: "review\.v5"/u);
+  assert.match(stand, /validateReviewOutput/u);
+  assert.match(stand, /copyFileSync\(source, target\)/u);
+  assert.match(stand, /chmodSync\(target, 0o600\)/u);
+  assert.match(stand, /rmSync\(isolatedCredentialDirectory/u);
+  assert.doesNotMatch(stand, /(?:installationId|repositoryId): "0"|repository: \{ id: "0"/u);
+  assert.doesNotMatch(stand, /--case|--record|recording|review\.v1/u);
+});
+
+test("live triage receives a host-visible exact-base Git checkout", () => {
+  const serve = readFileSync("src/serve.ts", "utf8");
+  const processor = readFileSync("src/live-issue-triage-processor.ts", "utf8");
+
+  assert.match(serve, /gitSnapshotSourceFactory: createGitHubGitSnapshotSourceFactory/u);
+  assert.match(processor, /const snapshotPath = source\.workspacePath/u);
+  assert.match(processor, /snapshot: \{ kind: "read_only_checkout", path: snapshotPath \}/u);
+  assert.match(processor, /source\.dispose\(\)/u);
+});
+
+test("semantic Issue actions have one runtime registry", () => {
+  const contract = readFileSync("src/storage/repository.ts", "utf8");
+  const webhook = readFileSync("src/github-webhook-server.ts", "utf8");
+  const storage = readFileSync("src/storage/sqlite-repository.ts", "utf8");
+
+  assert.match(
+    contract,
+    /export const issueSemanticActions = \["opened", "edited", "reopened", "closed"\] as const/u,
+  );
+  assert.match(webhook, /: issueSemanticActions;/u);
+  assert.match(storage, /issueSemanticActions\.map\(\(\) => "\?"\)/u);
+  assert.doesNotMatch(storage, /action IN \('opened', 'edited', 'reopened', 'closed'\)/u);
+});
+
+test("Review validation stages have one runtime registry", () => {
+  const contract = readFileSync("src/review-validation.ts", "utf8");
+  const storage = readFileSync("src/storage/sqlite-repository.ts", "utf8");
+  const initialSchema = readFileSync("migrations/0001_initial.sql", "utf8");
+  const tableMatch = /CREATE TABLE review_validation_failures\s*\([\s\S]*?\) STRICT;/u.exec(
+    initialSchema,
+  );
+  assert.ok(tableMatch);
+
+  assert.match(
+    contract,
+    /export const reviewValidationStages = \["parse", "schema", "structural", "secret"\] as const/u,
+  );
+  assert.match(storage, /isReviewValidationStage\(failure\.stage\)/u);
+  assert.doesNotMatch(storage, /new Set\(\["parse", "schema", "structural", "secret"\]\)/u);
+  assert.doesNotMatch(tableMatch[0], /parse|schema|structural|secret/u);
+});
+
+test("every journaled tool name comes strictly from the runtime contract registry", () => {
+  const journaled = [
+    "src/repository-tool-broker.ts",
+    "src/engines/agentic-review-runner.ts",
+    "src/engines/codex-app-server-client.ts",
+    "src/engines/claude-review-runner.ts",
+    "src/engines/claude-agent-turn.ts",
+  ]
+    .map((path) => readFileSync(path, "utf8"))
+    .join("\n");
+  // Two literal forms: journaled event name (tool:) and dynamic tool spec declaration.
+  const specs = [
+    readFileSync("src/repository-tool-broker.ts", "utf8"),
+    readFileSync("src/engines/agentic-review-runner.ts", "utf8"),
+  ].join("\n");
+  const literals = new Set([
+    ...[...journaled.matchAll(/\btool: "([a-z][a-z0-9_]*)"/gu)].map((match) => match[1] ?? ""),
+    ...[...specs.matchAll(/^ {4}name: "([a-z][a-z0-9_]*)",$/gmu)].map((match) => match[1] ?? ""),
+  ]);
+  assert.ok(literals.size >= 10, "writer modules stopped declaring tool names as string literals");
+  for (const name of literals) {
+    assert.ok(
+      (AGENTIC_TOOL_REGISTRY as readonly string[]).includes(name),
+      `writer emits an unregistered tool name: ${name}`,
+    );
+  }
+  const repository = readFileSync("src/storage/sqlite-repository.ts", "utf8");
+  assert.match(repository, /isRegisteredAgenticTool\(event\.tool\)/u);
+  const initialSchema = readFileSync("migrations/0001_initial.sql", "utf8");
+  const toolEventsMatch =
+    /CREATE TABLE "model_invocation_tool_events"\s*\([\s\S]*?\) STRICT;/u.exec(initialSchema);
+  assert.ok(toolEventsMatch);
+  assert.doesNotMatch(
+    toolEventsMatch[0],
+    /tool IN \(/u,
+    "schema must use structural constraints rather than a closed tool enum",
+  );
+});
+
+test("both provider factories write agentic tool traces to the durable journal", () => {
+  const serve = readFileSync("src/serve.ts", "utf8");
+  const bindings = [
+    ...serve.matchAll(
+      /onToolEvent: async \(event\) => repository\.appendModelInvocationToolEvent\(event\)/gu,
+    ),
+  ];
+  assert.equal(bindings.length, 2);
+});
+
+test("pre-inference failover belongs to the single provider router and requires zero usage", () => {
+  const router = readFileSync("src/engines/provider-routing-engine.ts", "utf8");
+  assert.match(router, /isZeroMeasuredUsage\(error\)/u);
+  assert.match(router, /primary === "codex" \? "claude" : "codex"/u);
+  for (const path of [
+    "src/engines/codex-subscription-engine.ts",
+    "src/engines/claude-subscription-engine.ts",
+  ]) {
+    const provider = readFileSync(path, "utf8");
+    assert.doesNotMatch(provider, /ProviderRoutingEngine|fallbackProvider/u);
+  }
+});
+
+test("container network access follows provider conversation control, not credential storage", () => {
+  const container = readFileSync("src/analysis-container.ts", "utf8");
+  assert.match(
+    container,
+    /"--network",\n(?:\s*\/\/[^\n]*\n)*\s*request\.providerControlPlane === undefined \? "none" : "bridge"/u,
+  );
+  const runner = readFileSync("src/engines/agentic-review-runner.ts", "utf8");
+  assert.doesNotMatch(
+    runner,
+    /ANTHROPIC_|CLAUDE_CODE_OAUTH_TOKEN|HTTPS?_PROXY|NODE_USE_ENV_PROXY/u,
+  );
+  const turn = readFileSync("src/engines/claude-agent-turn.ts", "utf8");
+  assert.match(turn, /\.\.\.this\.#access\.passthroughNames/u);
+  assert.match(turn, /CLAUDE_CODE_STOP_HOOK_BLOCK_CAP/u);
+  assert.match(turn, /\[stopHookBlockCapEnvironment\]: "0"/u);
+  assert.match(turn, /"HTTPS_PROXY"/u);
+  assert.match(turn, /"NODE_USE_ENV_PROXY"/u);
+});
+
+test("current pull request review runtime has no legacy compatibility path", () => {
+  const codex = readFileSync("src/engines/codex-subscription-engine.ts", "utf8");
+  assert.doesNotMatch(codex, /agenticReview\s*=\s*false|delete compactPrompt\.full_diff/u);
+
+  const validation = readFileSync("src/review-validation.ts", "utf8");
+  assert.doesNotMatch(validation, /"review\.v1"|"context-manifest\.v2"/u);
+
+  const manifest = readFileSync("schemas/context-manifest.v4.schema.json", "utf8");
+  assert.doesNotMatch(manifest, /urn:grom:schema:context-manifest:v2/u);
+
+  const broker = readFileSync("src/repository-tool-broker.ts", "utf8");
+  assert.doesNotMatch(broker, /name: "repo_test"|tool === "repo_test"/u);
+  const operator = readFileSync("src/operator.ts", "utf8");
+  assert.doesNotMatch(operator, /zeroModelTools/u);
+});
+
+test("Claude and Codex share review authority and one direct typed Review schema", () => {
+  const codexReview = readFileSync("src/engines/codex-agentic-review.ts", "utf8");
+  const codex = readFileSync("src/engines/codex-subscription-engine.ts", "utf8");
+  const claude = readFileSync("src/engines/claude-subscription-engine.ts", "utf8");
+  const claudeRunner = readFileSync("src/engines/claude-review-runner.ts", "utf8");
+  const sharedRunner = readFileSync("src/engines/agentic-review-runner.ts", "utf8");
+  const repositoryBroker = readFileSync("src/repository-tool-broker.ts", "utf8");
+  const schemas = readFileSync("src/engines/review-schemas.ts", "utf8");
+  for (const source of [codexReview, claude]) {
+    assert.match(source, /leadReviewInstructions/u);
+    assert.match(source, /runAgenticReview/u);
+  }
+  assert.match(codex, /canonicalAgenticReviewTurnOutputSchema/u);
+  assert.match(claude, /canonicalAgenticReviewTurnOutputSchema/u);
+  assert.doesNotMatch(codex, /canonicalReviewEnvelopeSchema/u);
+  assert.doesNotMatch(claude, /canonicalReviewEnvelopeSchema/u);
+  for (const source of [codex, claude])
+    assert.doesNotMatch(source, /function (?:parse\w*Envelope|unwrapOutput)/u);
+  assert.doesNotMatch(sharedRunner, /completionReviewOutputSchema/u);
+  assert.match(sharedRunner, /name: "request_review_completion"/u);
+  assert.match(sharedRunner, /review terminated without an accepted completion challenge/u);
+  assert.doesNotMatch(sharedRunner, /challenge_evidence_nonce/u);
+  assert.match(sharedRunner, /review_challenge_nonce/u);
+  assert.match(sharedRunner, /new Set\(\["repo_read", "repo_diff"\]\)/u);
+  assert.match(sharedRunner, /canCompleteReview/u);
+  assert.match(sharedRunner, /completionAuthorized/u);
+  assert.match(sharedRunner, /never an unverified assumption and never a coverage gap/u);
+  assert.match(sharedRunner, /name it in human_review_needs/u);
+  assert.match(sharedRunner, /category is policy[\s\S]*is never required/u);
+  assert.match(sharedRunner, /Set severity from the consequence/u);
+  const presentation = readFileSync("src/presentation.ts", "utf8");
+  assert.doesNotMatch(presentation, /modelConfidence|model_confidence/u);
+  // Calibration guarantees are enforced by the coordinator, not merely stated in prompt prose.
+  assert.match(presentation, /humanReviewNeeds/u);
+  assert.match(readFileSync("src/review-validation.ts", "utf8"), /function withoutBlockingPolicy/u);
+  assert.match(claudeRunner, /Stop:[\s\S]*reviewCompletionAuthorized/u);
+  assert.doesNotMatch(claudeRunner, /findings\.length|coverage\.status|toolTrace\.length/u);
+  assert.match(repositoryBroker, /completionEvidenceIdentity/u);
+  assert.doesNotMatch(claudeRunner, /safeParse|invalid repository tool arguments/u);
+  assert.doesNotMatch(schemas, /completion_handle/u);
+  for (const source of [codexReview, codex, claude]) {
+    assert.doesNotMatch(source, /request_review_completion|completion_handle/u);
+  }
+});
+
+test("model prose never becomes a machine output contract", () => {
+  const claudeReview = readFileSync("src/engines/claude-review-runner.ts", "utf8");
+  for (const source of [claudeReview]) {
+    assert.doesNotMatch(source, /JSON\.parse\([^)]*(?:result|terminal)\./u);
+    assert.doesNotMatch(source, /```json|indexOf\(["']\{["']\)|lastIndexOf\(["']\}["']\)/u);
+  }
+  assert.match(claudeReview, /outputFormat: \{[\s\S]*input\.request\.outputSchema/u);
+  assert.match(claudeReview, /rawOutput: terminal\.structured_output/u);
+  assert.doesNotMatch(claudeReview, /submit_review/u);
+});
+
+test("output language is resolved only from input-side context", () => {
+  const runtime = sourceFiles("src").filter((path) => !path.endsWith(".test.ts"));
+  const consumers = runtime
+    .filter((path) => path !== "src/grom-config.ts")
+    .filter((path) => readFileSync(path, "utf8").includes("resolveOutputLanguage("))
+    .map((path) => relative(".", path))
+    .sort();
+  assert.deepEqual(consumers, [
+    "src/live-issue-triage-processor.ts",
+    "src/live-review-processor.ts",
+  ]);
+
+  const issue = readFileSync("src/live-issue-triage-processor.ts", "utf8");
+  assert.equal([...issue.matchAll(/resolveOutputLanguage\(/gu)].length, 2);
+  assert.match(
+    issue,
+    /resolveOutputLanguage\(input\.configuredLanguage, `\$\{input\.issueTitle\}\\n\$\{input\.issueBody\}`\)/u,
+  );
+  assert.match(
+    issue,
+    /resolveOutputLanguage\([\s\S]{0,100}`\$\{observed\.title\}\\n\$\{observed\.body\}`/u,
+  );
+
+  const review = readFileSync("src/live-review-processor.ts", "utf8");
+  assert.equal([...review.matchAll(/resolveOutputLanguage\(/gu)].length, 2);
+  assert.equal(
+    [...review.matchAll(/resolveOutputLanguage\([\s\S]{0,100}context\.promptContent/gu)].length,
+    2,
+  );
+
+  assert.doesNotMatch(
+    runtime.map((path) => readFileSync(path, "utf8")).join("\n"),
+    /assertConfiguredOutputLanguage|output_language_mismatch|model output language does not match/u,
+  );
+});
+// A deadline stamped before waiting on the model slot would burn away on someone else's run:
+// the attempt times out before sending a single token. Only src/engines/model-slot.ts sets the window.
+// The stage gate of a pipeline is excluded: queueing there intentionally consumes the run's own window.
+test("engine invocations never queue for a model slot on a deadline stamped before the wait", () => {
+  const violations = sourceFiles("src")
+    .filter((path) => !path.endsWith(".test.ts"))
+    .filter((path) => path !== join("src", "engines", "model-slot.ts"))
+    .filter((path) => {
+      const source = readFileSync(path, "utf8");
+      return (
+        (source.includes("runScoped(") || source.includes("runInModelSlot(")) &&
+        source.includes("executeEngine(")
+      );
+    })
+    .map((path) => relative(".", path));
+  assert.deepEqual(violations, []);
+});
+
+// Admitting a policy finding must rest on controller-minted observation provenance. Checking a
+// quote in model-owned prose is the coordinator dictating finding phrasing (Constitution §10).
+test("the policy citation gate rests on controller provenance, not on model-owned prose", () => {
+  const source = readFileSync("src/policy-citation.ts", "utf8");
+  assert.doesNotMatch(source, /finding\.(?:body|title|suggestion)/u);
+  assert.match(source, /index\.get\(item\.content_digest\)/u);
+  assert.match(source, /instruction\.paths\.has\(source\)/u);
+});
+
+// Routine run supersession by a newer revision must not be logged as an internal GROM error:
+// a bare string reason bypasses classification and collapses into internal_error.
+test("run cancellation carries the engine cancellation code, not a bare string", () => {
+  const violations = sourceFiles("src")
+    .filter((path) => !path.endsWith(".test.ts"))
+    .filter((path) => /\.abort\(\s*(?:"|`|codedError\()/u.test(readFileSync(path, "utf8")))
+    .map((path) => relative(".", path));
+  assert.deepEqual(violations, []);
+});
+
+test("recognized commands have one closed terminal outcome vocabulary and a durable publisher", () => {
+  const migration = readFileSync("migrations/0001_initial.sql", "utf8");
+  const lifecycle = readFileSync("docs/product/request-lifecycle.md", "utf8");
+  for (const outcome of requestTerminalOutcomes) {
+    assert.match(migration, new RegExp(`'${outcome}'`, "u"));
+    assert.match(lifecycle, new RegExp(`\\b${outcome}\\b`, "u"));
+  }
+  for (const path of [
+    "src/live-review-processor.ts",
+    "src/live-issue-triage-processor.ts",
+    "src/serve.ts",
+  ]) {
+    assert.match(
+      readFileSync(path, "utf8"),
+      /publishTerminal|publishFailure|planTerminalStatus/u,
+      path,
+    );
+  }
+  assert.match(readFileSync("src/serve.ts", "utf8"), /runStatusRecoveryTimer/u);
+});
+
+// Analysis container memory limit and tmpfs workspace size share one cgroup, so both values must
+// live in a single module: if they diverge, the kernel triggers OOM instead of tmpfs failure.
+test("analysis container memory limit and workspace size are defined by one module", () => {
+  const violations = sourceFiles("src")
+    .filter((path) => !path.endsWith(".test.ts"))
+    .filter((path) => {
+      const source = readFileSync(path, "utf8");
+      return source.includes('"--memory"') || source.includes("512 * 1024 * 1024");
+    })
+    .map((path) => relative(".", path))
+    .filter((path) => path !== "src/analysis-container.ts");
+  assert.deepEqual(violations, []);
+  // Both tmpfs mounts and the process floor live in one cgroup, so assert their exact sum rather
+  // than comparing a single term against the limit: 511 MiB of workspace is also "below the limit".
+  assert.equal(
+    maxAnalysisWorkspaceBytes + analysisContainerTmpBytes + analysisContainerProcessFloorBytes,
+    analysisContainerMemoryBytes,
+  );
+  const source = readFileSync("src/analysis-container.ts", "utf8");
+  assert.equal(source.includes("size=67108864"), false);
+});
+
+// One model slot is acquired per run: `admission.maxConcurrentRuns` promises runs to the operator,
+// and the review delivery pool is sized to match. Placing slots per pass would decouple the config
+// name from runtime behavior.
+test("the model gate acquires one slot per run rather than one slot per pass", () => {
+  const source = readFileSync("src/review-delivery.ts", "utf8");
+  assert.equal(source.includes("runInModelSlot(reviewSlot"), true);
+  // The slot enters a pass in only one way — via the `slot` field on `executeEngineInModelSlot`;
+  // its absence across the entire file is independent of the pass loop structure.
+  assert.equal(source.includes("slot:"), false);
+  assert.equal(readFileSync("src/engines/model-slot.ts", "utf8").includes("runPooled"), false);
+});
+
+// Prior-finding fate is shown across the whole PR, so "fixed" must arrive as a model declaration
+// backed by evidence rather than being inferred by the coordinator from silence on a fingerprint.
+test("only a declared status backed by evidence marks a prior finding fixed", () => {
+  const source = readFileSync("src/review-renderer.ts", "utf8");
+
+  assert.match(source, /effectiveStatus\(finding\) === status/u);
+  assert.match(source, /\?\? "not_examined";/u);
+  assert.equal(source.includes('?? "fixed"'), false);
+  assert.match(source, /entry\.status === "fixed" && \(entry\.evidence \?\? \[\]\)\.length === 0/u);
+  // Statuses without verifiable support — withdrawn, silent, not_examined — clear at the same
+  // granularity used for missed marks: line numbers do not carry over across revisions.
+  assert.match(source, /publishedScopes\.has\(scopeKey\(finding\.category, finding\.location\)\)/u);
+  // Proven "fixed" is overridden only by proven contradiction at the exact cited point: matching
+  // merely the file against exact-head evidence would be guesswork.
+  assert.match(source, /publishedPoints\.has\(pointKey\(finding\.category, finding\.location\)\)/u);
+  assert.match(source, /declaredStatus === "fixed"\s*\? publishedPoints/u);
+  // The set is taken before newInline filtering and includes quarantined and policy-suppressed
+  // findings: everything whose text the reader sees below the summary section.
+  assert.match(
+    source,
+    /\[\.\.\.verified, \.\.\.candidates\]\.map\(\(\{ candidate \}\) => candidate\)/u,
+  );
+  assert.match(
+    source,
+    /decision\.findings\.map\(\(\{ candidate \}\) => candidate\),\s*\.\.\.\(input\.suppressedFindings \?\? \[\]\)/u,
+  );
+  // The reason belongs to the status it came from — both within a pass and during merge.
+  assert.match(source, /entry\?\.status === status \? entry\.reason : undefined/u);
+  assert.match(
+    readFileSync("src/review-validation.ts", "utf8"),
+    /\(\{ fingerprint, status \}\) => `\$\{fingerprint\}\\u0000\$\{status\}`/u,
+  );
+  // Evidence for "fixed" must identify content observed by the run via its digest rather than
+  // a `source` label; refusal of a model status belongs to the model, not the coordinator.
+  const delivery = readFileSync("src/review-delivery.ts", "utf8");
+  assert.match(delivery, /\.\.\.\(citedReview\.review\.prior_finding_statuses \?\? \[\]\),/u);
+  assert.match(
+    delivery,
+    /entry\.status === "fixed" &&\s*!\(entry\.evidence \?\? \[\]\)\.some\(\(evidence\) => observedDigests\.has\(evidence\.content_digest\)\)/u,
+  );
+  assert.match(delivery, /prior-finding-status-unsupported[\s\S]{0,400}?invalid_model_output/u);
+  // Four refusal reasons are distinguishable to the operator: the coordinator classifies them into
+  // the message, durable journal, and dropped-pass reason — never into `error.name`.
+  assert.match(
+    delivery,
+    /if \(!knownFingerprints\.has\(entry\.fingerprint\)\) return "unknown_fingerprint";/u,
+  );
+  assert.match(delivery, /is not supported: \$\{refusedPriorStatus\.code\}/u);
+  assert.match(delivery, /pass_prior_status_unsupported:\$\{refusal\.code\}/u);
+  // An invalid status belongs to its pass: that pass is dropped from the union, and the run fails
+  // only if no valid pass survives. Otherwise dual-pass would be twice as fragile as single-pass.
+  assert.match(
+    delivery,
+    /const supportedIndexes = passRefusals\.flatMap\(\(\{ index, refusal \}\) =>\s*refusal === undefined \? \[index\] : \[\],\s*\);\s*const unionCandidates =\s*supportedIndexes\.length > 0 \? supportedIndexes : validIndexes;/u,
+  );
+});
+
+// Calling something "previously missed" asserts about a prior run, not a guess: without proven
+// immutability of the point between prior head and exact head, the finding stays in "Open".
+test("previously missed status requires proven immutability of the point", () => {
+  const source = readFileSync("src/review-renderer.ts", "utf8");
+
+  assert.match(
+    source,
+    /missed: !seen && changedPaths !== null && path !== null && !changedPaths\.has\(path\)/u,
+  );
+  assert.match(source, /previouslyMissed: fresh\.filter\(\(\{ missed \}\) => missed\)/u);
+  // The seen key ignores prose body and line numbers; otherwise restating a prior finding would be
+  // labeled as previously missed.
+  assert.match(source, /const scope = scopeKey\(finding\.category, finding\.location\);/u);
+  assert.match(source, /const seen = priorScopes\.has\(scope\);/u);
+  // A seen scope never vanishes into silence: its row stays filled by the surviving prior finding
+  // or, absent that, the fresh defect in that scope without a "new" badge.
+  assert.match(source, /if \(openScopes\.has\(scope\)\) return \[\];/u);
+  assert.match(
+    source,
+    /\.\.\.fresh\.filter\(\(\{ seen \}\) => seen\)\.map\(\(\{ row \}\) => row\)/u,
+  );
+  assert.equal(source.includes("normalizedFindingFingerprint"), false);
+  // Seen tracking ignores which block printed the point: quarantined and policy-suppressed findings
+  // arrive alongside findings with a published fate.
+  assert.match(source, /\[\.\.\.priorSubject\.findings, \.\.\.priorSubject\.seenPoints\]/u);
+  const storage = readFileSync("src/storage/sqlite-repository.ts", "utf8");
+  // Only evaluated findings yield a fate, whereas any printed finding counts as seen: the status
+  // filter appears in exactly one of the two queries.
+  assert.equal(
+    storage.split("AND finding.evidence_status IN ('verified', 'unverified')").length - 1,
+    1,
+  );
+  assert.match(
+    storage,
+    /SELECT DISTINCT finding\.category AS category, finding\.location_json AS locationJson/u,
+  );
+  // A policy-suppressed finding is excluded from the decision, so its point is recorded separately;
+  // otherwise the next run would know nothing about it.
+  assert.match(storage, /\(input\.suppressedFindings \?\? \[\]\)\.entries\(\)/u);
+  assert.match(storage, /'structurally_valid', 'dismissed'/u);
+  // Unproven immutability never stays silent: otherwise an empty section looks like unexamined clean code.
+  assert.match(
+    readFileSync("src/live-review-processor.ts", "utf8"),
+    /deltaEnabled && changedPathsSincePriorHead === null[\s\S]{0,600}?event: "delta\.degraded"[\s\S]{0,200}?reasonCode: "prior_head_unreachable"/u,
+  );
+  // The model has no channel to claim this label: review.v5 exposes no `previously_missed` field.
+  assert.equal(
+    readFileSync("schemas/review.v5.schema.json", "utf8").includes("previously_missed"),
+    false,
+  );
+});
+
+const ignoredRepoDirs = new Set([
+  ".claude",
+  ".codex",
+  ".git",
+  ".meta",
+  "coverage",
+  "dist",
+  "node_modules",
+  "var",
+]);
+const binaryRepoExtensions = new Set([
+  ".gif",
+  ".ico",
+  ".jpeg",
+  ".jpg",
+  ".key",
+  ".pem",
+  ".png",
+  ".webp",
+  ".woff",
+  ".woff2",
+]);
+
+function repositoryFiles(directory = ".", includeBinary = false): string[] {
+  return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
+    const path = directory === "." ? entry.name : join(directory, entry.name);
+    if (
+      path === "deploy/reference/data" ||
+      path === "deploy/reference/secrets" ||
+      path === "deploy/reference/.env"
+    ) {
+      return [];
+    }
+    if (entry.isDirectory()) {
+      return ignoredRepoDirs.has(entry.name) ? [] : repositoryFiles(path, includeBinary);
+    }
+    const dot = entry.name.lastIndexOf(".");
+    const ext = dot >= 0 ? entry.name.slice(dot).toLowerCase() : "";
+    if (
+      entry.name.includes(".sqlite") ||
+      entry.name === ".env" ||
+      (entry.name.startsWith(".env.") && entry.name !== ".env.example") ||
+      entry.name === "auth.json"
+    ) {
+      return [];
+    }
+    if (!includeBinary && (binaryRepoExtensions.has(ext) || ext === ".key" || ext === ".pem")) {
+      return [];
+    }
+    return [path];
+  });
+}
+
+function sha256Hex(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+test("repository paths and contents contain no private, client, or personal identifiers", () => {
+  // Store digests rather than banned tokens so public source code never lists private names.
+  const bannedDigests = new Set([
+    "f9a53ba506543f2c0921f670e0f053298baf67728db8077d83526b6f655c5a08",
+    "04e84b3a86c2a0163fbad3c88dc6b8dc987faad300b456195703f93e137e0130",
+    "e390491c5f6992bdd71699583f573ab2d0490aad1047c19161f82dd8677a5639",
+    "ac2784de4d74429e6c42b561d4ff6dc3a10fc36d548aa64f6da4ce9ee6e114ff",
+    "1ab49e46a69ff0875fe4df5255761af445fdfd85a38c78bcbab9fed97c22fc79",
+    "662e9c3c1742d4531466ab11b59531ee008501b884c10a2f6f3d6ce31f36958f",
+    "c1ceda644156011c772bf7dddef944055e99dd4b5c1052b0f347c6298e4035e1",
+    "191c3b72d198acef1997bae2fb8f3b0e4b7ee6ab1dc0a331f8468a8870197643",
+    "2393e592057282fceb6ccd4df5be8b73192ea3f8adbee01d9f21f2d72210dee2",
+    "2539f24a38fcd8c6ed1d89e908d35b16411772fc36e4cab62b02b555d92b1a95",
+    "bf264d5186bcfa594c9cf86773b1ff6d1ce75783fb4322f0853776dfe3e75929",
+    "f62b2192d6960b4a72d03d03bbf067a325c255967c75c70d9a51b803575b9c81",
+    "6b981cde70b37dd25db2196c64b0c3ce6805e701b0edb3af4bb7fdf43aa30366",
+  ]);
+  const genericPatterns = [
+    /(?:^|[\s"'`(])\/(?:home|Users)\/[a-z0-9_-]+/iu,
+    /\b(?!(?:host\.)?docker\.internal\b)[a-z0-9-]+\.internal\b/iu,
+  ];
+  const tokenDigestCache = new Map<string, string>();
+  const isBannedToken = (token: string): boolean => {
+    let digest = tokenDigestCache.get(token);
+    if (digest === undefined) {
+      digest = sha256Hex(token);
+      tokenDigestCache.set(token, digest);
+    }
+    return bannedDigests.has(digest);
+  };
+  const scanText = (label: string, text: string, violations: string[]) => {
+    for (const pattern of genericPatterns) {
+      if (pattern.test(text)) {
+        violations.push(`${label} matched ${pattern.source}`);
+      }
+    }
+    const lower = text.toLowerCase();
+    for (const match of lower.matchAll(/[a-z0-9]+(?:[./_-][a-z0-9]+)*/gu)) {
+      const compound = match[0];
+      if (isBannedToken(compound)) {
+        violations.push(`${label} matched banned identifier`);
+        return;
+      }
+      if (
+        compound.includes("/") ||
+        compound.includes("-") ||
+        compound.includes(".") ||
+        compound.includes("_")
+      ) {
+        for (const word of compound.split(/[./_-]/u)) {
+          if (word.length >= 4 && isBannedToken(word)) {
+            violations.push(`${label} matched banned token`);
+            return;
+          }
+        }
+      }
+    }
+  };
+  const violations: string[] = [];
+  for (const path of repositoryFiles(".", true)) {
+    scanText(`path:${path}`, path, violations);
+  }
+  for (const path of repositoryFiles(".", false)) {
+    scanText(path, readFileSync(path, "utf8"), violations);
+  }
+  assert.deepEqual(violations, []);
+});
+
+test("stray non-locale Cyrillic never creeps outside explicit Russian-locale files", () => {
+  const allowedCyrillicFiles = new Set([
+    "src/git-review-source.test.ts",
+    "src/grom-config.test.ts",
+    "src/issue-analysis.ts",
+    "src/issue-specification-v2.test.ts",
+    "src/issue-specification-v2.ts",
+    "src/live-issue-triage-processor.test.ts",
+    "src/local-stand.test.ts",
+    "src/presentation.test.ts",
+    "src/presentation.ts",
+    "src/review-renderer.test.ts",
+    "src/review-renderer.ts",
+  ]);
+  const unexpected = repositoryFiles(".", false)
+    .filter((path) => /[\u0400-\u04FF]/u.test(readFileSync(path, "utf8")))
+    .filter((path) => !allowedCyrillicFiles.has(path));
+  assert.deepEqual(unexpected, []);
+});
