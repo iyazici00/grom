@@ -30,6 +30,7 @@ flowchart TB
         subgraph PROVIDER["2. Provider Control-Plane Container"]
             SDK["Codex App-Server / Claude Agent SDK"]
             NET["Bridge Network (Provider API / Optional HTTPS_PROXY)"]
+            CRED["Provider Credential (API Key via Env Allowlist or Mounted Home)"]
         end
         subgraph COMPUTE["3. Compute Container (per repo_shell call)"]
             RO["Exact-Head Checkout (Read-Only)"]
@@ -58,7 +59,12 @@ flowchart TB
 3. **Same-Session Adversarial Challenge:**
    - Before returning a final `review.v5` payload, the reviewer calls `request_review_completion`, receives a one-time `review_challenge_nonce`, and must inspect fresh unexamined exact-head repository content (`repo_read` or `repo_diff`) carrying that nonce before completion is unlocked.
 
-4. **Executable Boundary Enforcement (`src/architecture.test.ts`):**
+4. **Provider Credentials Stop at the Control Plane:**
+   - Provider API keys (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`), Claude gateway tokens, and optional proxy variables reach only the provider control-plane container through an environment allowlist; subscription modes mount the provider home instead. With a Codex API key, the container logs in into an in-memory (tmpfs) Codex home, starts the app-server without the variable, disables the provider shell tool, and denies the model access to that home; the container's init wrapper still holds the variable.
+   - Two forbidden-value lists stay separate. The control-plane list holds only GitHub/controller secrets, because the container layer rejects any allowed variable whose value is forbidden. The compute list adds every provider key and token the coordinator knows and guards `repo_shell` containers and tool arguments.
+   - Compute containers never receive provider keys or proxy variables.
+
+5. **Executable Boundary Enforcement (`src/architecture.test.ts`):**
    - SQLite driver stays inside `src/storage/`.
    - File log sinks stay inside `src/log-sink.ts`.
    - Narrow `contents: write` tokens stay strictly isolated to `resolveClosedFindingThreads`.

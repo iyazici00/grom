@@ -31,7 +31,28 @@ npm run stand -- <baseSha> <headSha> \
   --repo-root=<repo> --engine=codex --config=fixtures/stand/instance.yaml
 ```
 
-For Claude, pass `GROM_STAND_CLAUDE_IMAGE=sha256:<provider>` alongside `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` / `CLAUDE_CODE_OAUTH_TOKEN` (gateway mode) or `GROM_CLAUDE_HOME` (subscription mode). If your gateway sits behind a TLS-intercepting proxy, pass its CA PEM path via `GROM_STAND_CLAUDE_GATEWAY_CA` (mounted as `NODE_EXTRA_CA_CERTS`). Proxy environment variables (`HTTPS_PROXY`, `https_proxy`, etc.) pass through as-is, so host-local proxies should use `host.docker.internal` rather than `127.0.0.1`.
+For Claude, pass `GROM_STAND_CLAUDE_IMAGE=sha256:<provider>` instead of `GROM_STAND_CODEX_IMAGE` (Claude is the default `--engine`).
+
+Each engine selects its credential explicitly:
+
+| Variable | Values | Default |
+| --- | --- | --- |
+| `GROM_STAND_CODEX_CREDENTIAL` | `api_key`, `subscription` | `subscription` |
+| `GROM_STAND_CLAUDE_CREDENTIAL` | `api_key`, `gateway` | `gateway` |
+
+- **Codex `api_key`:** requires `OPENAI_API_KEY`; no Codex home is copied.
+- **Codex `subscription`:** copies `auth.json` from `CODEX_HOME` (default `~/.codex`) into a private temporary directory that the stand removes on exit.
+- **Claude `api_key`:** requires `ANTHROPIC_API_KEY`.
+- **Claude `gateway`:** requires `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` or `CLAUDE_CODE_OAUTH_TOKEN`. If your gateway sits behind a TLS-intercepting proxy, pass its CA PEM path via `GROM_STAND_CLAUDE_GATEWAY_CA` (mounted as `NODE_EXTRA_CA_CERTS`).
+
+```bash
+GROM_STAND_CODEX_CREDENTIAL=api_key OPENAI_API_KEY=<key> \
+GROM_STAND_CODEX_IMAGE=sha256:<provider> \
+GROM_STAND_COMPUTE_IMAGE=sha256:<compute> \
+npm run stand -- <baseSha> <headSha> --repo-root=<repo> --engine=codex
+```
+
+As in production, provider keys and tokens reach only the provider control-plane container. The stand forbids `GITHUB_TOKEN` / `GH_TOKEN` there, and forbids those plus `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, and `CLAUDE_CODE_OAUTH_TOKEN` in compute containers and tool arguments; a checkout containing any of these values is rejected. In `api_key` and `gateway` modes, proxy environment variables (`HTTPS_PROXY`, `https_proxy`, etc.) pass through to the provider container as-is, so host-local proxies should use `host.docker.internal` rather than `127.0.0.1`.
 
 ## Issue Analysis & Specification Cases
 

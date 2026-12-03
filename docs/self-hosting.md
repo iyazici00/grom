@@ -7,7 +7,7 @@ This guide walks through setting up GROM from a clean clone to your first live G
 - **OS:** Linux host (Docker Engine / Docker Compose v2)
 - **Node.js:** `24.x` (`>=24.18.1 <25`) if building the CLI locally
 - **Public HTTPS endpoint:** Reverse proxy (Caddy, Nginx, or Cloudflare Tunnel) forwarding `POST /webhooks/github` to `127.0.0.1:8787`
-- **Provider credentials:** An authenticated Codex CLI home (`codex-home`) and/or a Claude gateway or subscription setup
+- **Provider credentials:** An OpenAI API key (Codex) and/or an Anthropic API key (Claude). Subscription homes and the Claude gateway remain supported alternatives (see [`providers.md`](providers.md)).
 
 ## 1. Create the GitHub App
 
@@ -73,6 +73,8 @@ chmod 0700 config secrets data data/codex-home data/claude-home data/backups dat
 chmod 0600 .env config/repositories.json
 ```
 
+`grom init` also creates `data/codex-home` and `data/claude-home`; they stay empty unless a provider uses `credential: subscription`.
+
 Place your GitHub App `.pem` key at `./secrets/github-app.pem` and webhook secret at `./secrets/github-webhook-secret` with mode `0600`.
 
 > **Important:** `GROM_HOST_STATE_PATH` must be identical inside and outside the coordinator container (e.g. `/srv/grom/data:/srv/grom/data` or `/srv/grom/state:/srv/grom/state`), because the coordinator mounts snapshots and auth directories into sibling Docker containers using host paths.
@@ -83,8 +85,10 @@ In `.env`, fill:
 - `GROM_UID=$(id -u)`, `GROM_GID=$(id -g)`
 - `DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)` (Linux)
 - `GROM_GITHUB_APP_ID`
-- `GROM_CODEX_IMAGE=sha256:...` (or comment out `GROM_CODEX_IMAGE` / `GROM_CODEX_HOME` if running Claude-only)
+- `OPENAI_API_KEY` for Codex and, once Claude is enabled, `ANTHROPIC_API_KEY` (the generated `config/grom.yaml` sets `credential: api_key` for both providers). Keep `.env` at mode `0600` and never commit it; the provider bills API-key usage per token.
+- `GROM_CODEX_IMAGE=sha256:...` (or comment out the Codex variables if running Claude-only)
 - `GROM_CLAUDE_IMAGE=sha256:...` (optional; remove/comment if running Codex-only)
+- `GROM_CODEX_HOME` / `GROM_CLAUDE_HOME` only for a provider switched to `credential: subscription`, or `ANTHROPIC_BASE_URL` plus `ANTHROPIC_AUTH_TOKEN` for Claude `credential: gateway`
 
 In `config/repositories.json`, register 1–100 repositories:
 
@@ -118,7 +122,7 @@ A healthy `doctor` check confirms:
 - GitHub App identity and required installation permissions (`issues:write`, `pull_requests:write`, `checks:write`, `contents:write`, `metadata:read`)
 - Repository authority and default branch resolution
 - SQLite quick check and zero foreign-key violations
-- Enabled provider image availability and auth/quota status
+- Enabled provider image availability and auth/quota status; for `credential: api_key`, only that the provider CLI inside the image loaded the key (`verification: "local_configuration"`, `authenticated: null`), not that the key is valid or has credit or model access
 
 Open a test PR in a registered repository: GROM should react with `👀` (when `acknowledgementReaction: eyes`), publish a Review and `grom/review` Check on the exact head SHA, and update them on a subsequent push.
 

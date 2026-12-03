@@ -73,7 +73,9 @@ export type AnalysisContainerRequest = {
   readonly stdin?: string;
   readonly providerControlPlane?:
     | { readonly kind: "codex" | "claude"; readonly credentialDirectory: string }
-    | { readonly kind: "claude_gateway"; readonly caCertificatePath?: string };
+    | { readonly kind: "claude_gateway"; readonly caCertificatePath?: string }
+    | { readonly kind: "claude_api_key" }
+    | { readonly kind: "codex_api_key" };
 };
 
 export type AnalysisContainerResult = {
@@ -154,7 +156,9 @@ function assertRequest(request: AnalysisContainerRequest): {
     if (
       request.providerControlPlane.kind !== "codex" &&
       request.providerControlPlane.kind !== "claude" &&
-      request.providerControlPlane.kind !== "claude_gateway"
+      request.providerControlPlane.kind !== "claude_gateway" &&
+      request.providerControlPlane.kind !== "claude_api_key" &&
+      request.providerControlPlane.kind !== "codex_api_key"
     ) {
       throw new AnalysisContainerNotStartedError("analysis provider control plane is invalid");
     }
@@ -417,17 +421,15 @@ type CreatedAnalysisContainer = {
   readonly id: string;
 };
 
-function createAnalysisContainer(
+// Validation and argument construction stay free of Docker calls, so the isolation contract of
+// every control plane is checkable without a daemon.
+export function analysisContainerCreateArguments(
   request: AnalysisContainerRequest,
+  owner: string,
   interactive: boolean,
-): CreatedAnalysisContainer {
+): readonly string[] {
   const { snapshotPath, credentialDirectory, runtimeUser, caCertificatePath } =
     assertRequest(request);
-  const dockerExecutable = trustedDockerExecutable();
-  const environment = runtimeEnvironment(request);
-  const owner = randomUUID();
-  // Cleanup of a failed creation shares the webhook response window with the synchronous create and ls.
-  const cleanupDeadline = Date.now() + ownedContainerCleanupMs;
   const name = `grom-analysis-${owner}`;
   const crashDeadlineSeconds = Math.max(1, Math.ceil((request.timeoutMs + 1_000) / 1_000));
   const workspaceMount = request.writableWorkspace === undefined ? "/workspace" : "/source";
@@ -443,7 +445,8 @@ function createAnalysisContainer(
     "never",
     "--network",
     // Network access goes to whoever talks to the model provider, not to whoever holds the credentials:
-    // the gateway authenticates with a header and mounts no credentials directory.
+    // the gateway and both API-key planes authenticate from the environment and mount no
+    // credentials directory, yet still need the provider's network.
     request.providerControlPlane === undefined ? "none" : "bridge",
     "--read-only",
     "--cap-drop",
@@ -514,6 +517,20 @@ function createAnalysisContainer(
         ]),
     ...request.command,
   );
+  return createArgs;
+}
+
+function createAnalysisContainer(
+  request: AnalysisContainerRequest,
+  interactive: boolean,
+): CreatedAnalysisContainer {
+  const owner = randomUUID();
+  const createArgs = analysisContainerCreateArguments(request, owner, interactive);
+  const dockerExecutable = trustedDockerExecutable();
+  const environment = runtimeEnvironment(request);
+  // Cleanup of a failed creation shares the webhook response window with the synchronous create and ls.
+  const cleanupDeadline = Date.now() + ownedContainerCleanupMs;
+  const name = `grom-analysis-${owner}`;
   const created = spawnSync(dockerExecutable, createArgs, {
     encoding: "utf8",
     env: environment,

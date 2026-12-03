@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  defaultGromConfig,
+  type GromConfig,
   GromConfigError,
   parseGromConfig,
   resolveGromConfig,
@@ -630,6 +632,51 @@ test("only instance configuration can select the Claude authentication mode", ()
         ),
       ),
     GromConfigError,
+  );
+});
+
+test("only instance configuration can select a direct API key for either provider", () => {
+  const providerYaml = (provider: "codex" | "claude", credential: string) =>
+    `version: 1\nengine:\n  providers:\n    ${provider}:\n      credential: ${credential}\n`;
+  const defaults = resolveGromConfig(parseGromConfig("version: 1\n"), undefined).config.engine;
+  assert.equal(defaults.providers.codex.credential, "subscription");
+  assert.equal(defaultGromConfig.engine.providers.codex.credential, "subscription");
+
+  for (const provider of ["codex", "claude"] as const) {
+    const instance = parseGromConfig(providerYaml(provider, "api_key"));
+    const resolved = resolveGromConfig(instance, undefined);
+    assert.equal(resolved.config.engine.providers[provider].credential, "api_key");
+    assert.notEqual(resolved.digest, resolveGromConfig(undefined, undefined).digest);
+    assert.equal(
+      resolveGromConfig(instance, parseGromConfig(providerYaml(provider, "api_key"))).config.engine
+        .providers[provider].credential,
+      "api_key",
+    );
+    assert.throws(
+      () => resolveGromConfig(instance, parseGromConfig(providerYaml(provider, "subscription"))),
+      new RegExp(`/engine/providers/${provider}/credential repository credential cannot`, "u"),
+    );
+    assert.throws(
+      () => resolveGromConfig(undefined, parseGromConfig(providerYaml(provider, "api_key"))),
+      new RegExp(`/engine/providers/${provider}/credential repository credential cannot`, "u"),
+    );
+    assert.throws(() => parseGromConfig(providerYaml(provider, "token")), GromConfigError);
+    assert.throws(
+      () =>
+        resolveGromConfig(
+          {
+            engine: { providers: { [provider]: { credential: "token" } } },
+          } as unknown as Partial<GromConfig>,
+          undefined,
+        ),
+      new RegExp(`/engine/providers/${provider}/credential is invalid`, "u"),
+    );
+  }
+  assert.throws(() => parseGromConfig(providerYaml("codex", "gateway")), GromConfigError);
+  assert.equal(
+    resolveGromConfig(parseGromConfig(providerYaml("claude", "gateway")), undefined).config.engine
+      .providers.claude.credential,
+    "gateway",
   );
 });
 

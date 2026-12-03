@@ -4,7 +4,7 @@ import type { PolicyCitationRejection } from "./policy-citation.js";
 
 // The adapter class name is historical: credential_mode names the credential channel, and the
 // signature must show exactly that, otherwise a pool reads as someone's personal subscription.
-function reviewAgentName(engine: {
+export function reviewAgentName(engine: {
   readonly adapter: string;
   readonly credential_mode: string;
 }): string {
@@ -12,10 +12,12 @@ function reviewAgentName(engine: {
   const channel =
     engine.credential_mode === "claude_gateway"
       ? "gateway"
-      : engine.credential_mode.endsWith("subscription") ||
-          engine.credential_mode.endsWith("subscription_oauth")
-        ? "subscription"
-        : engine.credential_mode;
+      : engine.credential_mode.endsWith("api_key")
+        ? "API key"
+        : engine.credential_mode.endsWith("subscription") ||
+            engine.credential_mode.endsWith("subscription_oauth")
+          ? "subscription"
+          : engine.credential_mode;
   return `${provider} (${channel})`;
 }
 

@@ -903,3 +903,133 @@ test("Codex subscription adapter selects the issue specification contract and en
   assert.match(agenticPrompt, /issue-specification\.v2/);
   assert.doesNotMatch(agenticPrompt, /issue_specification_json/);
 });
+
+test("Codex subscription mode keeps the readable quota contract and a credential home", () => {
+  const adapter = new CodexSubscriptionEngine({
+    image: `sha256:${"a".repeat(64)}`,
+    codexHomePath: "/operator/codex-home",
+    model: "gpt-6.2-sol",
+    effort: "high",
+    forbiddenCredentialValues: [],
+  });
+  assert.equal(adapter.descriptor.adapterId, "codex-subscription");
+  assert.equal(adapter.descriptor.adapterVersion, "0.156.1");
+  assert.equal(adapter.descriptor.credentialMode, "chatgpt_subscription");
+  assert.equal(adapter.descriptor.quotaVisibility, "readable");
+  assert.deepEqual(adapter.descriptor.requiredEnvironmentNames, ["CODEX_HOME"]);
+  assert.equal(typeof adapter.observeQuota, "function");
+
+  assert.throws(
+    () =>
+      new CodexSubscriptionEngine({
+        image: `sha256:${"a".repeat(64)}`,
+        credential: "subscription",
+        model: "gpt-6.2-sol",
+        effort: "high",
+        forbiddenCredentialValues: [],
+      }),
+    /requires a credential directory/u,
+  );
+});
+
+test("Codex API-key mode declares unreadable quota and exposes no quota observer", () => {
+  let quotaRunnerCalled = false;
+  const adapter = new CodexSubscriptionEngine({
+    image: `sha256:${"a".repeat(64)}`,
+    credential: "api_key",
+    model: "gpt-6.2-sol",
+    effort: "high",
+    forbiddenCredentialValues: [],
+    runner: {
+      async run() {
+        quotaRunnerCalled = true;
+        throw new Error("API-key mode has no quota observer");
+      },
+    },
+  });
+  assert.equal(adapter.descriptor.adapterId, "codex-subscription");
+  assert.equal(adapter.descriptor.adapterVersion, "0.156.1");
+  assert.equal(adapter.descriptor.credentialMode, "openai_api_key");
+  assert.equal(adapter.descriptor.quotaVisibility, "unreadable");
+  assert.deepEqual(adapter.descriptor.requiredEnvironmentNames, ["OPENAI_API_KEY"]);
+  // The quota-aware wrapper treats any defined observeQuota as readable quota.
+  assert.equal("observeQuota" in adapter, false);
+  assert.equal(adapter.observeQuota, undefined);
+  assert.equal(quotaRunnerCalled, false);
+});
+
+const apiKeyEngine = {
+  adapterId: "codex-subscription",
+  model: "gpt-6.2-sol",
+  credentialMode: "openai_api_key",
+} as const;
+
+test("Codex API-key mode publishes its credential identity and redacts every known secret", async () => {
+  const nowMs = 1_000;
+  const providerKey = "sk-fake-openai-key-for-tests-0000";
+  const succeeding = new CodexSubscriptionEngine({
+    image: `sha256:${"a".repeat(64)}`,
+    credential: "api_key",
+    model: "gpt-6.2-sol",
+    effort: "high",
+    forbiddenCredentialValues: ["github-secret-value"],
+    computeForbiddenCredentialValues: ["github-secret-value", providerKey],
+    agenticReviewRunner: {
+      async run() {
+        return {
+          rawOutput: triageRawOutput,
+          observations: [],
+          toolTrace: [],
+          toolTraceDigest: digestJson([]),
+          toolCalls: 0,
+          usage: {
+            inputTokens: 100,
+            cachedInputTokens: 0,
+            cacheWriteInputTokens: 0,
+            outputTokens: 10,
+            reasoningTokens: 0,
+          },
+        };
+      },
+    },
+    now: () => nowMs,
+  });
+  const result = await executeEngine(
+    succeeding,
+    { ...triageRequest(nowMs), requestedEngine: apiKeyEngine },
+    new AbortController().signal,
+    () => nowMs,
+  );
+  assert.equal(result.engine.credentialMode, "openai_api_key");
+  assert.equal(result.engine.quotaVisibility, "unreadable");
+
+  const failing = new CodexSubscriptionEngine({
+    image: `sha256:${"a".repeat(64)}`,
+    credential: "api_key",
+    model: "gpt-6.2-sol",
+    effort: "high",
+    forbiddenCredentialValues: ["github-secret-value"],
+    computeForbiddenCredentialValues: ["github-secret-value", providerKey],
+    agenticReviewRunner: {
+      async run() {
+        throw new Error(`provider rejected ${providerKey}`);
+      },
+    },
+    now: () => nowMs,
+  });
+  await assert.rejects(
+    executeEngine(
+      failing,
+      { ...request(nowMs), requestedEngine: apiKeyEngine },
+      new AbortController().signal,
+      () => nowMs,
+    ),
+    (error: unknown) => {
+      assert.ok(error instanceof EngineExecutionError);
+      assert.equal(error.code, "process_failed");
+      assert.ok(error.operatorDiagnostic?.includes("[redacted]"));
+      assert.equal(error.operatorDiagnostic?.includes(providerKey), false);
+      return true;
+    },
+  );
+});

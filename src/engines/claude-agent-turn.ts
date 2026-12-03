@@ -22,7 +22,7 @@ const stopHookBlockCapEnvironment = "CLAUDE_CODE_STOP_HOOK_BLOCK_CAP";
 interface ClaudeAgentTurnOptions {
   readonly providerImage: string;
   readonly claudeHomePath?: string;
-  readonly credential?: "subscription" | "gateway";
+  readonly credential?: ClaudeCredentialMode;
   readonly gatewayCaPath?: string;
   readonly model: string;
   readonly effort: "medium" | "high" | "xhigh";
@@ -39,7 +39,7 @@ const gatewayEnvironmentNames: readonly string[] = Object.freeze([
   "_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL",
 ]);
 
-const gatewayProxyEnvironmentNames: readonly string[] = Object.freeze([
+const providerProxyEnvironmentNames: readonly string[] = Object.freeze([
   "HTTPS_PROXY",
   "HTTP_PROXY",
   "https_proxy",
@@ -49,10 +49,17 @@ const gatewayProxyEnvironmentNames: readonly string[] = Object.freeze([
 
 const gatewayPassthroughNames: readonly string[] = Object.freeze([
   ...gatewayEnvironmentNames,
-  ...gatewayProxyEnvironmentNames,
+  ...providerProxyEnvironmentNames,
 ]);
 
-export type ClaudeCredentialMode = "subscription" | "gateway";
+const apiKeyEnvironmentNames: readonly string[] = Object.freeze(["ANTHROPIC_API_KEY"]);
+
+const apiKeyPassthroughNames: readonly string[] = Object.freeze([
+  ...apiKeyEnvironmentNames,
+  ...providerProxyEnvironmentNames,
+]);
+
+export type ClaudeCredentialMode = "subscription" | "gateway" | "api_key";
 
 export interface ClaudeProviderAccess {
   readonly credentialMode: string;
@@ -75,6 +82,14 @@ export function claudeProviderAccess(
         kind: "claude_gateway" as const,
         ...(gatewayCaPath === undefined ? {} : { caCertificatePath: gatewayCaPath }),
       },
+    });
+  }
+  if (credential === "api_key") {
+    return Object.freeze({
+      credentialMode: "claude_api_key",
+      passthroughNames: apiKeyPassthroughNames,
+      requiredEnvironmentNames: apiKeyEnvironmentNames,
+      controlPlane: { kind: "claude_api_key" as const },
     });
   }
   if (claudeHomePath === undefined) {

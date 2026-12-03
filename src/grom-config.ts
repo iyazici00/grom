@@ -30,6 +30,7 @@ export interface GromConfig {
     readonly providers: {
       readonly codex: {
         readonly enabled: boolean;
+        readonly credential: "subscription" | "api_key";
         readonly models: Readonly<Record<"triage" | "specification" | "review", string>>;
         readonly effort: Readonly<
           Record<"triage" | "specification" | "review", "medium" | "high" | "xhigh">
@@ -37,7 +38,7 @@ export interface GromConfig {
       };
       readonly claude: {
         readonly enabled: boolean;
-        readonly credential: "subscription" | "gateway";
+        readonly credential: "subscription" | "gateway" | "api_key";
         readonly models: Readonly<Record<"triage" | "specification" | "review", string>>;
         readonly effort: Readonly<
           Record<"triage" | "specification" | "review", "medium" | "high" | "xhigh">
@@ -139,6 +140,7 @@ export const defaultGromConfig: GromConfig = Object.freeze({
     providers: Object.freeze({
       codex: Object.freeze({
         enabled: true,
+        credential: "subscription",
         models: Object.freeze({
           triage: "gpt-6.2-sol",
           specification: "gpt-6.2-sol",
@@ -370,7 +372,11 @@ export function resolveGromConfig(
     record(instanceProviders.claude).credential ??
       defaultGromConfig.engine.providers.claude.credential,
   );
-  if (claudeCredential !== "subscription" && claudeCredential !== "gateway") {
+  if (
+    claudeCredential !== "subscription" &&
+    claudeCredential !== "gateway" &&
+    claudeCredential !== "api_key"
+  ) {
     throw new GromConfigError(["/engine/providers/claude/credential is invalid"]);
   }
   const repositoryCredential = record(repositoryProviders.claude).credential;
@@ -379,8 +385,27 @@ export function resolveGromConfig(
       "/engine/providers/claude/credential repository credential cannot override instance",
     ]);
   }
+  const codexCredential = String(
+    record(instanceProviders.codex).credential ??
+      defaultGromConfig.engine.providers.codex.credential,
+  );
+  if (codexCredential !== "subscription" && codexCredential !== "api_key") {
+    throw new GromConfigError(["/engine/providers/codex/credential is invalid"]);
+  }
+  const repositoryCodexCredential = record(repositoryProviders.codex).credential;
+  if (
+    repositoryCodexCredential !== undefined &&
+    String(repositoryCodexCredential) !== codexCredential
+  ) {
+    throw new GromConfigError([
+      "/engine/providers/codex/credential repository credential cannot override instance",
+    ]);
+  }
   const resolvedProviders = {
-    codex: resolveProvider("codex", ["triage", "specification", "review"]),
+    codex: {
+      ...resolveProvider("codex", ["triage", "specification", "review"]),
+      credential: codexCredential,
+    },
     claude: {
       ...resolveProvider("claude", ["triage", "specification", "review"]),
       credential: claudeCredential,

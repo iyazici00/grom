@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
+  type AnalysisContainerRequest,
   AnalysisContainerNotStartedError,
+  analysisContainerCreateArguments,
   analysisContainerMemoryBytes,
   analysisContainerProcessFloorBytes,
   analysisContainerTmpBytes,
@@ -153,4 +155,116 @@ test("a docker call diagnostic separates a timeout from a daemon refusal", () =>
     "status=none signal=sigterm code=etimedout",
   );
   assert.equal(dockerCallDiagnostic({ status: 1, signal: null }), "status=1 signal=none code=none");
+});
+
+function providerRequest(
+  snapshotPath: string,
+  providerControlPlane: NonNullable<AnalysisContainerRequest["providerControlPlane"]>,
+  allowedEnvironmentNames: readonly string[],
+): AnalysisContainerRequest {
+  return {
+    image: `grom-provider@sha256:${"b".repeat(64)}`,
+    snapshotPath,
+    command: ["node", "/opt/grom/dist/engines/claude-auth-runner.js", "api_key"],
+    environmentSource: {},
+    allowedEnvironmentNames,
+    forbiddenCredentialValues: [],
+    timeoutMs: 1_000,
+    maxOutputBytes: 1_024,
+    providerControlPlane,
+  };
+}
+
+function valueAfter(args: readonly string[], flag: string): string | undefined {
+  const index = args.indexOf(flag);
+  return index < 0 ? undefined : args[index + 1];
+}
+
+function passedEnvironment(args: readonly string[]): string[] {
+  return args.flatMap((argument, index) => (args[index - 1] === "--env" ? [argument] : []));
+}
+
+function mounts(args: readonly string[]): string[] {
+  return args.flatMap((argument, index) => (args[index - 1] === "--mount" ? [argument] : []));
+}
+
+// API-key planes authenticate from an allowlisted variable: they reach the provider over the
+// network but never see a host credential directory or run as the controller identity.
+for (const plane of [
+  { kind: "claude_api_key", key: "ANTHROPIC_API_KEY" },
+  { kind: "codex_api_key", key: "OPENAI_API_KEY" },
+] as const) {
+  test(`the ${plane.kind} control plane gets network but no credential mount`, () => {
+    const directory = mkdtempSync(join(tmpdir(), "grom-api-key-plane-"));
+    try {
+      const args = analysisContainerCreateArguments(
+        providerRequest(directory, { kind: plane.kind }, [plane.key, "HTTPS_PROXY"]),
+        "owner",
+        true,
+      );
+      assert.equal(valueAfter(args, "--network"), "bridge");
+      assert.equal(valueAfter(args, "--user"), "65532:65532");
+      assert.equal(args.includes("--read-only"), true);
+      assert.deepEqual(mounts(args), [
+        `type=bind,src=${realpathSync(directory)},dst=/workspace,readonly`,
+      ]);
+      assert.deepEqual(passedEnvironment(args), [plane.key, "HTTPS_PROXY"]);
+      assert.equal(
+        args.some((argument) => /CLAUDE_CONFIG_DIR|CODEX_HOME|NODE_EXTRA_CA_CERTS/u.test(argument)),
+        false,
+      );
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  test(`the ${plane.kind} control plane refuses a writable workspace`, () => {
+    const directory = mkdtempSync(join(tmpdir(), "grom-api-key-plane-"));
+    try {
+      assert.throws(
+        () =>
+          analysisContainerCreateArguments(
+            {
+              ...providerRequest(directory, { kind: plane.kind }, [plane.key]),
+              writableWorkspace: { maxBytes: 1024 * 1024 },
+            },
+            "owner",
+            false,
+          ),
+        (error: unknown) =>
+          error instanceof AnalysisContainerNotStartedError &&
+          error.message === "provider control plane cannot receive a writable workspace",
+      );
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+}
+
+test("offline compute containers keep no network", () => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-compute-plane-"));
+  try {
+    const args = analysisContainerCreateArguments(request(1024 * 1024, directory), "owner", false);
+    assert.equal(valueAfter(args, "--network"), "none");
+    assert.deepEqual(passedEnvironment(args), []);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("an unknown provider control plane kind is refused before start", () => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-unknown-plane-"));
+  try {
+    const plane = { kind: "openai_gateway" } as unknown as NonNullable<
+      AnalysisContainerRequest["providerControlPlane"]
+    >;
+    assert.throws(
+      () => analysisContainerCreateArguments(providerRequest(directory, plane, []), "owner", false),
+      (error: unknown) =>
+        error instanceof AnalysisContainerNotStartedError &&
+        error.message === "analysis provider control plane is invalid",
+    );
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });

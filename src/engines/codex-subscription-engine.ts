@@ -4,7 +4,11 @@ import {
   issueSpecificationInstructions,
   leadReviewInstructions,
 } from "./agentic-review-runner.js";
-import { type CodexAgenticReviewResult, CodexAgenticReviewRunner } from "./codex-agentic-review.js";
+import {
+  type CodexAgenticReviewResult,
+  CodexAgenticReviewRunner,
+  type CodexCredentialMode,
+} from "./codex-agentic-review.js";
 import { CodexQuotaObserver } from "./codex-quota-observer.js";
 import {
   type AgenticToolEventV1,
@@ -13,6 +17,7 @@ import {
   type EngineAdapterResult,
   type EngineDescriptor,
   EngineExecutionError,
+  type EngineQuotaObservation,
   type EngineRequest,
   engineAdapterProtocolVersion,
   issueSpecificationContractVersion,
@@ -39,10 +44,12 @@ export interface AnalysisContainerRunner {
 
 interface CodexSubscriptionEngineOptions {
   readonly image: string;
-  readonly codexHomePath: string;
+  readonly codexHomePath?: string;
+  readonly credential?: CodexCredentialMode;
   readonly model: string;
   readonly effort: "medium" | "high" | "xhigh";
   readonly forbiddenCredentialValues: readonly string[];
+  readonly computeForbiddenCredentialValues?: readonly string[];
   readonly runner?: AnalysisContainerRunner;
   readonly now?: () => number;
   readonly computeImage?: string;
@@ -479,22 +486,33 @@ function redactedDiagnostic(value: string, forbiddenValues: readonly string[]): 
 
 export class CodexSubscriptionEngine implements EngineAdapter<EngineRequest> {
   readonly descriptor: EngineDescriptor;
+  // An instance property rather than a method: the quota-aware wrapper treats any defined
+  // observeQuota as readable quota, so API-key mode must leave it absent. `declare` keeps the
+  // class field semantics from defining it as an own `undefined` property.
+  declare readonly observeQuota?: (
+    request: EngineRequest,
+    signal: AbortSignal,
+  ) => Promise<EngineQuotaObservation>;
 
-  readonly #forbiddenCredentialValues: readonly string[];
+  readonly #diagnosticSecrets: readonly string[];
   readonly #now: () => number;
-  readonly #quotaObserver: CodexQuotaObserver;
   readonly #effort: "medium" | "high" | "xhigh";
   readonly #agenticReview: Pick<CodexAgenticReviewRunner, "run">;
 
   constructor(options: CodexSubscriptionEngineOptions) {
+    const credential = options.credential ?? "subscription";
+    const codexHomePath = options.codexHomePath;
+    if (credential === "subscription" && codexHomePath === undefined) {
+      throw new Error("Codex subscription mode requires a credential directory");
+    }
     this.#effort = options.effort;
     this.descriptor = Object.freeze({
       protocolVersion: engineAdapterProtocolVersion,
       adapterId: "codex-subscription",
       adapterVersion: "0.156.1",
       model: options.model,
-      credentialMode: "chatgpt_subscription",
-      quotaVisibility: "readable",
+      credentialMode: credential === "api_key" ? "openai_api_key" : "chatgpt_subscription",
+      quotaVisibility: credential === "api_key" ? "unreadable" : "readable",
       workflows: Object.freeze([
         "pull_request_review",
         "issue_triage",
@@ -505,34 +523,42 @@ export class CodexSubscriptionEngine implements EngineAdapter<EngineRequest> {
         triageSchemaId,
         issueSpecificationSchemaId,
       ] as const),
-      requiredEnvironmentNames: Object.freeze(["CODEX_HOME"]),
+      requiredEnvironmentNames: Object.freeze([
+        credential === "api_key" ? "OPENAI_API_KEY" : "CODEX_HOME",
+      ]),
       reviewProtocol: "repo_tools_v1",
     });
-    this.#forbiddenCredentialValues = [...options.forbiddenCredentialValues];
+    this.#diagnosticSecrets = [
+      ...(options.computeForbiddenCredentialValues ?? options.forbiddenCredentialValues),
+    ];
     this.#now = options.now ?? Date.now;
     this.#agenticReview =
       options.agenticReviewRunner ??
       new CodexAgenticReviewRunner({
         providerImage: options.image,
         ...(options.computeImage === undefined ? {} : { computeImage: options.computeImage }),
-        codexHomePath: options.codexHomePath,
+        ...(codexHomePath === undefined || credential === "api_key" ? {} : { codexHomePath }),
+        credential,
         model: this.descriptor.model,
         effort: this.#effort,
         forbiddenCredentialValues: options.forbiddenCredentialValues,
+        ...(options.computeForbiddenCredentialValues === undefined
+          ? {}
+          : { computeForbiddenCredentialValues: options.computeForbiddenCredentialValues }),
         outputSchema: codexAgenticReviewOutputSchema,
         now: this.#now,
         ...(options.onToolEvent === undefined ? {} : { onToolEvent: options.onToolEvent }),
       });
-    this.#quotaObserver = new CodexQuotaObserver({
-      image: options.image,
-      codexHomePath: options.codexHomePath,
-      forbiddenCredentialValues: options.forbiddenCredentialValues,
-      ...(options.runner === undefined ? {} : { runner: options.runner }),
-    });
-  }
-
-  async observeQuota(request: EngineRequest, signal: AbortSignal) {
-    return await this.#quotaObserver.observe(request.snapshot.path, signal);
+    if (credential === "subscription" && codexHomePath !== undefined) {
+      const quotaObserver = new CodexQuotaObserver({
+        image: options.image,
+        codexHomePath,
+        forbiddenCredentialValues: options.forbiddenCredentialValues,
+        ...(options.runner === undefined ? {} : { runner: options.runner }),
+      });
+      this.observeQuota = async (request, signal) =>
+        await quotaObserver.observe(request.snapshot.path, signal);
+    }
   }
 
   async execute(request: EngineRequest, signal: AbortSignal): Promise<EngineAdapterResult> {
@@ -578,7 +604,7 @@ export class CodexSubscriptionEngine implements EngineAdapter<EngineRequest> {
         null,
         redactedDiagnostic(
           error instanceof Error ? error.message : "unknown agentic review failure",
-          this.#forbiddenCredentialValues,
+          this.#diagnosticSecrets,
         ),
       );
     }

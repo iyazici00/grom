@@ -497,6 +497,169 @@ process.stdout.write(JSON.stringify({
   }
 });
 
+const fakeAnthropicApiKey = "sk-ant-fake-key-for-acceptance-000000";
+const fakeOpenAiApiKey = "sk-fake-openai-key-for-acceptance-000000";
+const providerProxyEnvironment = {
+  HTTPS_PROXY: "http://proxy.example.test:3128",
+  HTTP_PROXY: "http://proxy.example.test:3128",
+  https_proxy: "http://proxy.example.test:3128",
+  http_proxy: "http://proxy.example.test:3128",
+  NODE_USE_ENV_PROXY: "1",
+};
+
+test("provider keys pass the control-plane allowlist only while they stay off its forbidden list", () => {
+  const source = {
+    ANTHROPIC_API_KEY: fakeAnthropicApiKey,
+    OPENAI_API_KEY: fakeOpenAiApiKey,
+    ...providerProxyEnvironment,
+  };
+  const names = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", ...Object.keys(providerProxyEnvironment)];
+  assert.deepEqual(
+    createAnalysisEnvironment(source, names, ["controller-secret-123456789"]),
+    source,
+  );
+  // This refusal is why provider keys belong only to the compute forbidden list: a control plane
+  // that also forbade them could never receive them through its allowlist.
+  for (const [name, value] of [
+    ["ANTHROPIC_API_KEY", fakeAnthropicApiKey],
+    ["OPENAI_API_KEY", fakeOpenAiApiKey],
+  ] as const) {
+    assert.throws(
+      () => createAnalysisEnvironment(source, [name], [value]),
+      /aliases GitHub credential material/,
+      name,
+    );
+  }
+});
+
+test("analysis container rejects compute input that carries a provider API key", async () => {
+  const directory = mkdtempSync(join(process.cwd(), ".grom-security-compute-input-"));
+  chmodSync(directory, 0o755);
+  const computeRequest = {
+    image: canonicalImage,
+    snapshotPath: directory,
+    environmentSource: {
+      ...process.env,
+      ANTHROPIC_API_KEY: fakeAnthropicApiKey,
+      OPENAI_API_KEY: fakeOpenAiApiKey,
+    },
+    allowedEnvironmentNames: [],
+    forbiddenCredentialValues: [fakeAnthropicApiKey, fakeOpenAiApiKey],
+    timeoutMs: 5_000,
+    maxOutputBytes: 8_192,
+    allowExecutableTemp: true,
+    writableWorkspace: { maxBytes: 16 * 1024 * 1024 },
+  } as const;
+  try {
+    for (const key of [fakeAnthropicApiKey, fakeOpenAiApiKey]) {
+      await assert.rejects(
+        runAnalysisContainer({
+          ...computeRequest,
+          command: ["/bin/sh", "-lc", `curl -H 'x-api-key: ${key}' https://example.test`],
+        }),
+        /analysis input contains GitHub credential material/,
+      );
+      await assert.rejects(
+        runAnalysisContainer({
+          ...computeRequest,
+          command: ["/bin/sh", "-lc", "cat"],
+          stdin: `token=${key}\n`,
+        }),
+        /analysis input contains GitHub credential material/,
+      );
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("analysis container compute sees no provider key, proxy variable or provider auth file", {
+  skip: process.env.GROM_SECURITY_CONTAINER_ACCEPTANCE !== "1",
+}, async () => {
+  const directory = mkdtempSync(join(process.cwd(), ".grom-security-compute-provider-"));
+  chmodSync(directory, 0o755);
+  writeFileSync(join(directory, "source.txt"), "exact-head\n", { mode: 0o644 });
+  const providerNames = [
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    ...Object.keys(providerProxyEnvironment),
+  ];
+  try {
+    // The program receives only names and digests of the key values: a key inside the command
+    // would be refused before the container starts.
+    const program = `
+import { createHash } from "node:crypto";
+import { readdir, readFile } from "node:fs/promises";
+const names = ${JSON.stringify(providerNames)};
+const digests = ${JSON.stringify(
+      [fakeAnthropicApiKey, fakeOpenAiApiKey].map((key) =>
+        createHash("sha256").update(key).digest("hex"),
+      ),
+    )};
+const visible = names.filter((name) => process.env[name] !== undefined);
+const valueLeak = Object.values(process.env).some((value) =>
+  digests.includes(createHash("sha256").update(value ?? "").digest("hex")),
+);
+let procLeak = false;
+for (const pid of await readdir("/proc")) {
+  if (!/^\\d+$/.test(pid)) continue;
+  try {
+    const entries = (await readFile(\`/proc/\${pid}/environ\`, "utf8")).split("\\0");
+    for (const entry of entries) {
+      const value = entry.slice(entry.indexOf("=") + 1);
+      if (digests.includes(createHash("sha256").update(value).digest("hex"))) procLeak = true;
+    }
+  } catch {}
+}
+const authFiles = [];
+async function walk(path, depth) {
+  let entries;
+  try { entries = await readdir(path, { withFileTypes: true }); } catch { return; }
+  for (const entry of entries) {
+    const child = path === "/" ? \`/\${entry.name}\` : \`\${path}/\${entry.name}\`;
+    if (entry.name === "auth.json" || entry.name === ".credentials.json") authFiles.push(child);
+    if (entry.isDirectory() && depth < 4) await walk(child, depth + 1);
+  }
+}
+const roots = ["/tmp", process.env.HOME ?? "/", "/codex-home", "/tmp/codex-home", "/claude-home"];
+for (const root of new Set(roots)) if (root !== "/") await walk(root, 0);
+let network = true;
+try { await fetch("https://api.openai.com", { signal: AbortSignal.timeout(1000) }); } catch { network = false; }
+process.stdout.write(JSON.stringify({ visible, valueLeak, procLeak, authFiles, network }) + "\\n");
+`;
+    const result = await runAnalysisContainer({
+      image: canonicalImage,
+      snapshotPath: directory,
+      command: ["node", "--input-type=module", "-e", program],
+      environmentSource: {
+        ...process.env,
+        ANTHROPIC_API_KEY: fakeAnthropicApiKey,
+        OPENAI_API_KEY: fakeOpenAiApiKey,
+        ...providerProxyEnvironment,
+      },
+      allowedEnvironmentNames: [],
+      forbiddenCredentialValues: [fakeAnthropicApiKey, fakeOpenAiApiKey],
+      timeoutMs: 10_000,
+      maxOutputBytes: 8_192,
+      allowExecutableTemp: true,
+      writableWorkspace: { maxBytes: 16 * 1024 * 1024 },
+    });
+    assert.equal(result.outcome, "completed", result.stderr);
+    assert.equal(result.exitCode, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout.trim()), {
+      visible: [],
+      valueLeak: false,
+      procLeak: false,
+      authFiles: [],
+      network: false,
+    });
+    assert.equal(result.stdout.includes(fakeAnthropicApiKey), false);
+    assert.equal(result.stdout.includes(fakeOpenAiApiKey), false);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("analysis container broker executes a focused runtime reproduction with exit provenance", {
   skip: process.env.GROM_SECURITY_CONTAINER_ACCEPTANCE !== "1",
 }, async () => {
