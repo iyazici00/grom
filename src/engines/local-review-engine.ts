@@ -342,33 +342,43 @@ export function createLocalReviewAdapter(input: {
   let isolatedCodexHome: string | null = null;
   let sourceCodexAuthPath: string | null = null;
   let initialCodexAuthBytes: Buffer | null = null;
-  const syncRotatedCodexAuth = (): void => {
+  const syncRotatedCodexAuth = (): Error | null => {
     if (
       isolatedCodexHome === null ||
       sourceCodexAuthPath === null ||
       initialCodexAuthBytes === null
     ) {
-      return;
+      return null;
+    }
+    let current: Buffer;
+    try {
+      current = readFileSync(join(isolatedCodexHome, "auth.json"));
+      if (Buffer.compare(current, initialCodexAuthBytes) === 0) return null;
+      const parsed: unknown = JSON.parse(current.toString("utf8"));
+      if (parsed === null || Array.isArray(parsed) || typeof parsed !== "object") return null;
+    } catch {
+      return null;
     }
     try {
-      const target = join(isolatedCodexHome, "auth.json");
-      const current = readFileSync(target);
-      if (Buffer.compare(current, initialCodexAuthBytes) === 0) return;
-      const parsed: unknown = JSON.parse(current.toString("utf8"));
-      if (parsed === null || Array.isArray(parsed) || typeof parsed !== "object") return;
       writeFileSync(sourceCodexAuthPath, current, { mode: 0o600 });
-    } catch {
-      // Read-only bind mounts (:ro) or transient teardown states are best-effort here; the
-      // operator still gets the run outcome and temporary copy removal below runs unconditionally.
+      return null;
+    } catch (error) {
+      return error instanceof Error ? error : new Error(String(error));
     }
   };
   const cleanup = (): void => {
     if (isolatedCodexHome === null) return;
-    syncRotatedCodexAuth();
+    const sourcePath = sourceCodexAuthPath;
+    const writeError = syncRotatedCodexAuth();
     rmSync(isolatedCodexHome, { recursive: true, force: true });
     isolatedCodexHome = null;
     sourceCodexAuthPath = null;
     initialCodexAuthBytes = null;
+    if (writeError !== null) {
+      throw new LocalReviewSetupError(
+        `Codex rotated auth.json during the run, but writing the updated token back to ${sourcePath ?? "auth.json"} failed (${writeError.message}); the host refresh token is now stale — run \`codex login\` and keep auth.json mounted read-write`,
+      );
+    }
   };
   const shared = {
     image: input.providerImage,

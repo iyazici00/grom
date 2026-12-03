@@ -492,6 +492,30 @@ test("Codex subscription cleanup persists rotated auth.json and skips invalid up
   writeFileSync(secondIso, "{corrupt json", { mode: 0o600 });
   second.cleanup();
   assert.equal(readFileSync(sourceAuth, "utf8"), rotated);
+
+  if (process.getuid?.() !== 0) {
+    const third = createLocalReviewAdapter({
+      provider: "codex",
+      credential: "subscription",
+      providerImage: imageA,
+      computeImage: imageB,
+      model: "gpt-fixture",
+      effort: "high",
+      environment: { CODEX_HOME: home },
+      stateRoot,
+    });
+    const thirdIso = join(stateRoot, readdirSync(stateRoot)[0] as string, "auth.json");
+    writeFileSync(thirdIso, JSON.stringify({ tokens: { refresh_token: "newer" } }), {
+      mode: 0o600,
+    });
+    chmodSync(sourceAuth, 0o400);
+    try {
+      assert.throws(() => third.cleanup(), setupError(/rotated auth\.json.*stale.*codex login/u));
+      assert.deepEqual(readdirSync(stateRoot), []);
+    } finally {
+      chmodSync(sourceAuth, 0o600);
+    }
+  }
 });
 
 test("adapter descriptors match every supported provider and credential pair", () => {
