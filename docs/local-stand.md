@@ -19,8 +19,8 @@ With `--format json`, `grom review-local` writes a single JSON object to stdout 
 3. `repository`: `<owner>/<name>` label from `--repository` (default `local/repository`).
 4. `baseSha`, `headSha`, `mergeBaseSha`: resolved Git SHAs for the reviewed range.
 5. `engine`: `{ provider, adapterId, model, effort, credentialMode, providerImage, computeImage }`.
-6. `usage`: engine-reported token and tool counts (`weightedTokens`, `toolCalls`, `outputTokens`) plus `costMicrounits: null` and `costMeasured: false`. Cost is never measured locally; the adapter's zero is never emitted as a measured free run.
-7. `toolCalls`: `{ total, byTool }` counted by the controller across repository tool calls (distinct from engine-reported `usage.toolCalls`).
+6. `usage`: engine-reported `EngineUsage` with `weightedTokens`, `toolCalls`, `costMicrounits: null`, and `costMeasured: false` always present. Optional fields (`uncachedInputTokens`, `cacheReadInputTokens`, `cacheWriteInputTokens`, `outputTokens`, `reasoningTokens`, `ttftMs`, `providerDurationMs`, `wallDurationMs`, `promptChars`, `stablePrefixChars`) appear only when the provider reports them. Cost is never measured locally; the adapter's zero is never emitted as a measured free run.
+7. `toolCalls`: `{ total, byTool }` counted by the controller across every agentic tool call the run observed (repository, hosted web, and finding/completion protocol tools; distinct from engine-reported `usage.toolCalls`). Zero counts are dropped, and `byTool` entries are sorted by count descending, then by name.
 8. `durationMs`: elapsed run duration in milliseconds.
 9. `passes`: `{ configured, executed }`.
 10. `context`: `{ intent, omissions }`, where `intent` has `{ status: "missing", reason }` and `omissions` includes `{ subject: "github_pull_request_context", reason, material: false }`.
@@ -31,22 +31,22 @@ With `--format json`, `grom review-local` writes a single JSON object to stdout 
 
 On exit code `1`, `review-local` writes nothing to stdout and prints `review-local failed: <reason>` to stderr with known secrets redacted (including when the rendered output itself contains a known credential value).
 
-**Illustrative example** (placeholder SHAs, image IDs, and counts):
+**Illustrative example** (placeholder SHAs, image IDs, and counts; `findings[]` element abbreviated — see [`schemas/review.v5.schema.json`](../schemas/review.v5.schema.json) for all finding fields):
 
 ```json
 {
   "verdict": "CHANGES_REQUIRED",
-  "reasonCodes": [],
+  "reasonCodes": ["required_finding"],
   "repository": "acme/service",
   "baseSha": "0000000000000000000000000000000000000001",
   "headSha": "0000000000000000000000000000000000000002",
   "mergeBaseSha": "0000000000000000000000000000000000000001",
   "engine": {
     "provider": "codex",
-    "adapterId": "fixture",
+    "adapterId": "codex-subscription",
     "model": "gpt-6.2-sol",
     "effort": "high",
-    "credentialMode": "api_key",
+    "credentialMode": "openai_api_key",
     "providerImage": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "computeImage": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
   },
@@ -73,12 +73,12 @@ On exit code `1`, `review-local` writes nothing to stdout and prints `review-loc
   "context": {
     "intent": {
       "status": "missing",
-      "reason": "local checkout has no pull request"
+      "reason": "Local CLI review has no GitHub pull request body or linked issue context."
     },
     "omissions": [
       {
         "subject": "github_pull_request_context",
-        "reason": "local checkout has no pull request",
+        "reason": "Local CLI review ran without GitHub pull request metadata, linked issues, or conversation threads.",
         "material": false
       }
     ]
@@ -86,6 +86,7 @@ On exit code `1`, `review-local` writes nothing to stdout and prints `review-loc
   "findings": [
     {
       "title": "Publishing before the outbox write loses the row",
+      "actionability": "required",
       "severity": "high"
     }
   ],
