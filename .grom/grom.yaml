@@ -1,5 +1,8 @@
 version: 1
 
+output:
+  language: en
+
 instructions:
   roots:
     - CONSTITUTION.md
