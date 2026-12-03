@@ -701,7 +701,6 @@ async function runFlow(
   dependencies: GitHubAppInitDependencies,
 ): Promise<GitHubAppInitResult> {
   const fetchImpl = dependencies.fetch ?? globalThis.fetch;
-  const nowMs = dependencies.nowMs ?? Date.now;
   const registerSignals = dependencies.registerSignals ?? registerProcessSignals;
   const openFile = dependencies.openFile ?? open;
   const layout = layoutFor(options.directory);
@@ -711,6 +710,7 @@ async function runFlow(
   const state = randomToken();
   let stateConsumed = false;
   let saving = false;
+  let timer: NodeJS.Timeout | undefined;
   const flowAbort = new AbortController();
   let settle: (outcome: Outcome) => void = () => undefined;
   let settled = false;
@@ -727,10 +727,10 @@ async function runFlow(
   let expectedHost = "";
   let formAction = "";
   let manifest: GitHubAppManifest | null = null;
-  const deadlineMs = nowMs() + options.timeoutMs;
 
+  // Once GitHub has already created the App and redirected with a code, give the conversion its own
+  // exchange budget rather than truncating it to whatever remained of the browser-wait deadline.
   const exchange = async (code: string): Promise<ConvertedApp> => {
-    const remainingMs = Math.max(1, Math.min(exchangeTimeoutMs, deadlineMs - nowMs()));
     let response: Response;
     try {
       response = await fetchImpl(
@@ -743,7 +743,7 @@ async function runFlow(
             "User-Agent": `grom/${GROM_VERSION}`,
           },
           redirect: "error",
-          signal: AbortSignal.any([flowAbort.signal, AbortSignal.timeout(remainingMs)]),
+          signal: AbortSignal.any([flowAbort.signal, AbortSignal.timeout(exchangeTimeoutMs)]),
         },
       );
     } catch {
@@ -793,8 +793,13 @@ async function runFlow(
       sendPlain(response, 400);
       return;
     }
-    // Consumed before the first await so two racing callbacks can never both exchange the code.
+    // Consumed before the first await so two racing callbacks can never both exchange the code,
+    // and the browser-wait timer is cancelled because GitHub has already created the App.
     stateConsumed = true;
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
     void (async () => {
       let result: GitHubAppInitResult;
       try {
@@ -849,7 +854,6 @@ async function runFlow(
   };
 
   const server = createServer(handleRequest);
-  let timer: NodeJS.Timeout | undefined;
   let unregisterSignals: (() => void) | undefined;
   try {
     const boundPort = await listen(server, options.port, options.bindHost);
@@ -864,16 +868,16 @@ async function runFlow(
           ? `${what} while saving the GitHub App credentials; ${settingsHint}`
           : `${what} before GitHub redirected back; no credentials were saved`,
       );
-    // A save that is already writing files finishes within milliseconds and reports its own
-    // outcome; abandoning it midway would report a failure while credentials land on disk.
-    const abandon = (what: string): void => {
-      if (!saving) settle({ ok: false, error: abandoned(what) });
-    };
-    timer = setTimeout(
-      () => abandon(`timed out after ${String(options.timeoutMs)} ms`),
-      options.timeoutMs,
-    );
-    unregisterSignals = registerSignals((signal) => abandon(`interrupted by ${signal}`));
+    // Once a valid callback arrives, the App already exists on GitHub, so only an explicit signal
+    // aborts the conversion; saving itself still ignores signals because it finishes in ms.
+    timer = setTimeout(() => {
+      if (!stateConsumed && !saving) {
+        settle({ ok: false, error: abandoned(`timed out after ${String(options.timeoutMs)} ms`) });
+      }
+    }, options.timeoutMs);
+    unregisterSignals = registerSignals((signal) => {
+      if (!saving) settle({ ok: false, error: abandoned(`interrupted by ${signal}`) });
+    });
 
     const startUrl = `http://${expectedHost}/start/${startToken}`;
     io.stderr(

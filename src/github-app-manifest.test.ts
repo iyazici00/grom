@@ -1227,3 +1227,37 @@ test("--public-port 80 uses the origin a browser sends, without the default port
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("a late callback near --timeout-ms finishes the conversion instead of stranding the App", async () => {
+  const root = temporaryRoot();
+  try {
+    const directory = join(root, "instance");
+    const fetch: typeof globalThis.fetch = async (_url, init) => {
+      await new Promise<void>((resolveDelay, rejectDelay) => {
+        const delay = setTimeout(resolveDelay, 90);
+        init?.signal?.addEventListener(
+          "abort",
+          () => {
+            clearTimeout(delay);
+            rejectDelay(new Error("aborted"));
+          },
+          { once: true },
+        );
+      });
+      return new Response(JSON.stringify(conversionBody()), {
+        status: 201,
+        headers: { "content-type": "application/json" },
+      });
+    };
+    const running = run(options(directory, { timeoutMs: 120 }), { fetch });
+    const start = await openStartPage(running);
+    await new Promise((resolveDelay) => setTimeout(resolveDelay, 70));
+    const callback = await send(start.port, `/callback?code=late&state=${start.state}`);
+    assert.equal(callback.status, 200);
+    assert.equal(await running.exit, 0);
+    assert.equal(existsSync(join(directory, "secrets", "github-app.pem")), true);
+    assert.equal(existsSync(join(directory, "secrets", "github-webhook-secret")), true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
