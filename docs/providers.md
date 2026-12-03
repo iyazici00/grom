@@ -1,8 +1,10 @@
 # Engine Providers & Routing
 
-GROM runs inference behind a single provider-neutral `EngineAdapter` boundary (`src/engines/contract.ts`). **Codex** and **Claude** receive identical repository tools, typed output schemas (`review.v5`, `issue-analysis.v1`, `issue-specification.v2`), completion challenges, and quality instructions.
+GROM runs inference behind a single provider-neutral `EngineAdapter` boundary (`src/engines/contract.ts`). **Codex** and **Claude** receive identical repository tools, completion challenges, and quality instructions, and satisfy the same canonical output contracts (`review.v5`, `issue-analysis.v1`, `issue-specification.v2`).
 
 Neither provider is mandatory: you can run Codex-only, Claude-only, or both side by side.
+
+To add another provider, see [`contributing-providers.md`](contributing-providers.md); planned provider directions are listed in [`ROADMAP.md`](../ROADMAP.md).
 
 ## Supported Providers
 

@@ -2,6 +2,11 @@
 
 Thank you for considering a contribution to GROM! Please read [`CONSTITUTION.md`](CONSTITUTION.md) and [`AGENTS.md`](AGENTS.md) before making substantial changes.
 
+## Where to Start
+
+- [`ROADMAP.md`](ROADMAP.md) lists the directions GROM is growing in and the non-goals that a contribution must not cross.
+- [`docs/contributing-providers.md`](docs/contributing-providers.md) is the guide for adding an inference provider adapter: the integration surface, the invariants, and the verification checklist.
+
 ## Developer Certificate of Origin (DCO)
 
 Every commit **must** include a `Signed-off-by` trailer certifying the [Developer Certificate of Origin](https://developercertificate.org/):
@@ -58,3 +63,4 @@ Every PR runs `.github/workflows/ci.yml`:
 - [ ] Architectural boundaries in `CONSTITUTION.md` and `docs/product/review-invariants.md` preserved
 - [ ] Relevant tests, schema fixtures (`fixtures/`), and documentation updated
 - [ ] For changes to prompts, context assembly, budgets, or models: evaluated via `npm run stand` (see [`docs/local-stand.md`](docs/local-stand.md))
+- [ ] For a new provider adapter: the checklist in [`docs/contributing-providers.md`](docs/contributing-providers.md) is complete
