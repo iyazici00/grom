@@ -577,14 +577,19 @@ test("reference Compose keeps the Claude image build in its own local-only file"
 
 test("reference runbook pulls pinned release images and builds Claude only locally", () => {
   const packageJson = JSON.parse(readFileSync("package.json", "utf8")) as { version: string };
+  const claudeInspectCommand = `docker image inspect --format '{{.Id}}' grom-claude:${packageJson.version}`;
+  for (const path of ["deploy/reference/README.md", "docs/self-hosting.md", "README.md"]) {
+    const doc = readFileSync(path, "utf8");
+    assert.ok(
+      doc.includes(claudeInspectCommand),
+      `${path} uses grom-claude:${packageJson.version}`,
+    );
+  }
   const runbook = readFileSync("deploy/reference/README.md", "utf8");
   assert.ok(runbook.includes(`docker pull ${gromImage}@sha256:`));
   assert.ok(runbook.includes(`docker pull ${codexImage}@sha256:`));
   assert.ok(
     runbook.includes("docker compose -f compose.claude.yaml --profile claude build claude-image"),
-  );
-  assert.ok(
-    runbook.includes(`docker image inspect --format '{{.Id}}' grom-claude:${packageJson.version}`),
   );
   const environment = readFileSync("deploy/reference/.env.example", "utf8");
   assert.doesNotMatch(environment, /^#?\s*GROM_CLAUDE_IMAGE=\S/m);

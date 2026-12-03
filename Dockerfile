@@ -32,7 +32,7 @@ COPY docs ./docs
 COPY .github/workflows/ci.yml ./.github/workflows/ci.yml
 COPY .github/workflows/release-images.yml ./.github/workflows/release-images.yml
 COPY LICENSE NOTICE ./
-COPY AGENTS.md CLAUDE.md CONSTITUTION.md biome.json .dockerignore ./
+COPY AGENTS.md CLAUDE.md CONSTITUTION.md README.md biome.json .dockerignore ./
 COPY Dockerfile ./
 RUN npm test
 RUN npm run lint
