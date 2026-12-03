@@ -1,0 +1,737 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import {
+  digestJson,
+  type EngineAdapter,
+  type EngineAdapterResult,
+  type EngineDescriptor,
+  EngineExecutionError,
+  engineAdapterProtocolVersion,
+  type ReviewEngineRequest,
+  reviewContractVersion,
+  reviewSchemaId,
+} from "./engines/contract.js";
+import {
+  fixtureEngineIdentity,
+  fixtureEvidenceId,
+  fixtureReviewFinding,
+  fixtureReviewOutput,
+} from "./review-delivery.test-helper.js";
+import {
+  parseReviewLocalArguments,
+  type ReviewLocalDependencies,
+  type ReviewLocalOptions,
+  runReviewLocal,
+} from "./review-local.js";
+
+// Git snapshots are created under GROM_HOST_STATE_PATH from the process environment, so the whole
+// file shares one isolated state root that every test asserts is empty afterwards.
+const stateRoot = mkdtempSync(join(tmpdir(), "grom-review-local-state-"));
+process.env.GROM_HOST_STATE_PATH = stateRoot;
+test.after(() => rmSync(stateRoot, { recursive: true, force: true }));
+
+const imageId = `sha256:${"a".repeat(64)}`;
+const credentialValue = "sk-review-local-test-credential-0123456789";
+const intentReason = "Local CLI review has no GitHub pull request body or linked issue context.";
+const omissionReason =
+  "Local CLI review ran without GitHub pull request metadata, linked issues, or conversation threads.";
+
+const descriptor: EngineDescriptor = Object.freeze({
+  protocolVersion: engineAdapterProtocolVersion,
+  ...fixtureEngineIdentity,
+  workflows: Object.freeze(["pull_request_review"] as const),
+  outputSchemaIds: Object.freeze([reviewSchemaId] as const),
+  requiredEnvironmentNames: Object.freeze([]),
+  reviewProtocol: "repo_tools_v1",
+});
+
+class InProcessReviewAdapter implements EngineAdapter {
+  readonly descriptor = descriptor;
+  readonly requests: ReviewEngineRequest[] = [];
+  readonly #output: (request: ReviewEngineRequest) => unknown;
+  readonly #failure: Error | undefined;
+
+  constructor(output: (request: ReviewEngineRequest) => unknown, failure?: Error) {
+    this.#output = output;
+    this.#failure = failure;
+  }
+
+  async execute(request: ReviewEngineRequest): Promise<EngineAdapterResult> {
+    this.requests.push(request);
+    if (this.#failure !== undefined) throw this.#failure;
+    const rawOutput = this.#output(request);
+    const toolTrace = [
+      {
+        ordinal: 0,
+        callId: "call-1",
+        tool: "repo_read" as const,
+        argumentsDigest: digestJson({ path: "src/publisher.ts" }),
+        responseDigest: digestJson({ path: "src/publisher.ts" }),
+        success: true,
+      },
+    ];
+    return {
+      protocolVersion: engineAdapterProtocolVersion,
+      workflow: request.workflow,
+      outputContractVersion: reviewContractVersion,
+      outputSchemaId: reviewSchemaId,
+      engine: {
+        adapterId: descriptor.adapterId,
+        adapterVersion: descriptor.adapterVersion,
+        model: descriptor.model,
+        credentialMode: descriptor.credentialMode,
+        effort: "high",
+        quotaVisibility: descriptor.quotaVisibility,
+      },
+      usage: {
+        weightedTokens: 1234,
+        toolCalls: toolTrace.length,
+        costMicrounits: 0,
+        outputTokens: 56,
+      },
+      responseDigest: digestJson(rawOutput),
+      rawOutput,
+      evidenceObservations: [
+        {
+          runId: request.runId,
+          headSha: request.headSha,
+          evidenceId: fixtureEvidenceId,
+          provenanceClass: "repository_observation",
+          source: `repo:${request.headSha}:src/publisher.ts`,
+          contentDigest: digestJson({ evidence: fixtureEvidenceId }),
+          support: "supports",
+          retrievedAtMs: 1,
+          verifierId: "grom-repository-tool-broker",
+          verifierVersion: "1",
+        },
+      ],
+      toolTrace,
+      toolTraceDigest: digestJson(toolTrace),
+      analysisCondition: "complete",
+      providerPromptDigest: request.prompt.digest,
+    };
+  }
+}
+
+const git = (cwd: string, args: readonly string[]): string =>
+  execFileSync(
+    "git",
+    [
+      "-c",
+      "user.name=GROM Test",
+      "-c",
+      "user.email=grom-test@example.com",
+      "-c",
+      "commit.gpgsign=false",
+      "-c",
+      "core.hooksPath=/dev/null",
+      ...args,
+    ],
+    { cwd, encoding: "utf8" },
+  );
+
+function createRepository(): string {
+  const repository = mkdtempSync(join(tmpdir(), "grom-review-local-repo-"));
+  git(repository, ["init", "-q", "-b", "main"]);
+  mkdirSync(join(repository, "src"));
+  const lines = Array.from(
+    { length: 24 },
+    (_unused, index) => `export const line${index + 1} = 1;`,
+  );
+  writeFileSync(join(repository, "src", "publisher.ts"), `${lines.join("\n")}\n`);
+  git(repository, ["add", "."]);
+  git(repository, ["commit", "-q", "-m", "base"]);
+  lines[11] = "export const line12 = await publishBeforeOutbox();";
+  writeFileSync(join(repository, "src", "publisher.ts"), `${lines.join("\n")}\n`);
+  git(repository, ["commit", "-q", "-am", "head"]);
+  return repository;
+}
+
+const repositoryRoot = createRepository();
+test.after(() => rmSync(repositoryRoot, { recursive: true, force: true }));
+
+function diffFinding(request: ReviewEngineRequest): Record<string, unknown> {
+  return {
+    ...fixtureReviewFinding(request, "Publishing before the outbox write loses the row"),
+    location: { type: "diff", path: "src/publisher.ts", side: "RIGHT", line: 12 },
+  };
+}
+
+function cleanOutput(request: ReviewEngineRequest): Record<string, unknown> {
+  return { ...fixtureReviewOutput(request, []), conclusion: "CLEAN", risk: "low" };
+}
+
+interface Harness {
+  readonly adapter: InProcessReviewAdapter;
+  readonly stdout: string[];
+  readonly stderr: string[];
+  readonly stateRoots: string[];
+  readonly cleaned: { count: number };
+  readonly dependencies: ReviewLocalDependencies;
+}
+
+function harness(
+  adapter: InProcessReviewAdapter,
+  environment: Readonly<Record<string, string>> = {},
+): Harness {
+  const stdout: string[] = [];
+  const stderr: string[] = [];
+  const stateRoots: string[] = [];
+  const cleaned = { count: 0 };
+  let clock = 1_000;
+  return {
+    adapter,
+    stdout,
+    stderr,
+    stateRoots,
+    cleaned,
+    dependencies: {
+      environment: {
+        GROM_HOST_STATE_PATH: stateRoot,
+        OPENAI_API_KEY: credentialValue,
+        ...environment,
+      },
+      cwd: repositoryRoot,
+      now: () => {
+        clock += 250;
+        return clock;
+      },
+      resolveImage: () => imageId,
+      createAdapter: (input) => {
+        stateRoots.push(input.stateRoot);
+        return {
+          adapter,
+          toolCallCounts: () => ({ repo_read: 2, repo_diff: 1, repo_search: 0, repo_shell: 1 }),
+          cleanup: () => {
+            cleaned.count += 1;
+          },
+        };
+      },
+    },
+  };
+}
+
+async function run(
+  h: Harness,
+  overrides: Partial<ReviewLocalOptions> = {},
+): Promise<{ code: number; stdout: string; stderr: string }> {
+  const options: ReviewLocalOptions = {
+    base: "HEAD~1",
+    head: "HEAD",
+    engine: "codex",
+    format: "markdown",
+    pull: false,
+    repository: { owner: "acme", name: "service" },
+    ...overrides,
+  };
+  const code = await runReviewLocal(
+    options,
+    { stdout: (text) => h.stdout.push(text), stderr: (text) => h.stderr.push(text) },
+    h.dependencies,
+  );
+  return { code, stdout: h.stdout.join(""), stderr: h.stderr.join("") };
+}
+
+function assertStateRemoved(h: Harness): void {
+  for (const path of h.stateRoots) assert.equal(existsSync(path), false, path);
+  for (const parent of ["operator", "snapshots"]) {
+    const path = join(stateRoot, parent);
+    assert.deepEqual(existsSync(path) ? readdirSync(path) : [], [], parent);
+  }
+}
+
+test("argument parsing applies defaults and accepts both flag forms in any position", () => {
+  assert.deepEqual(parseReviewLocalArguments(["main", "feature"]), {
+    base: "main",
+    head: "feature",
+    format: "markdown",
+    pull: false,
+    repository: { owner: "local", name: "repository" },
+  });
+  const expected: ReviewLocalOptions = {
+    base: "HEAD~1",
+    head: "HEAD",
+    repoRoot: "/repo",
+    engine: "claude",
+    credential: "gateway",
+    model: "model-x",
+    effort: "xhigh",
+    config: "/srv/grom/config/grom.yaml",
+    format: "json",
+    image: "grom-claude:local",
+    computeImage: `repo@sha256:${"b".repeat(64)}`,
+    pull: true,
+    repository: { owner: "acme", name: "service" },
+  };
+  const pairs: readonly [string, string][] = [
+    ["--repo-root", "/repo"],
+    ["--engine", "claude"],
+    ["--credential", "gateway"],
+    ["--model", "model-x"],
+    ["--effort", "xhigh"],
+    ["--config", "/srv/grom/config/grom.yaml"],
+    ["--format", "json"],
+    ["--image", "grom-claude:local"],
+    ["--compute-image", `repo@sha256:${"b".repeat(64)}`],
+    ["--repository", "acme/service"],
+  ];
+  const separate = pairs.flat();
+  const joined = pairs.map(([flag, value]) => `${flag}=${value}`);
+  for (const argv of [
+    ["HEAD~1", "HEAD", ...separate, "--pull"],
+    [...joined, "--pull", "HEAD~1", "HEAD"],
+    [...separate.slice(0, 6), "HEAD~1", "--pull", ...joined.slice(3), "HEAD"],
+  ]) {
+    assert.deepEqual(parseReviewLocalArguments(argv), expected, argv.join(" "));
+  }
+});
+
+test("argument parsing reports help and rejects every usage error class", () => {
+  assert.equal(parseReviewLocalArguments(["--help"]), "help");
+  assert.equal(parseReviewLocalArguments(["main", "-h"]), "help");
+  assert.equal(parseReviewLocalArguments(["--unknown", "x", "--help"]), "help");
+  for (const argv of [
+    [],
+    ["main"],
+    ["main", "feature", "extra"],
+    ["main", ""],
+    ["main", "feature", "--unknown", "value"],
+    ["main", "feature", "--unknown=value"],
+    ["main", "feature", "-x"],
+    ["main", "feature", "--model"],
+    ["main", "feature", "--model="],
+    ["main", "feature", "--model", ""],
+    ["main", "feature", "--model", "--pull"],
+    ["main", "feature", "--model", "a", "--model", "b"],
+    ["main", "feature", "--model=a", "--model", "b"],
+    ["main", "feature", "--pull", "--pull"],
+    ["main", "feature", "--pull=yes"],
+    ["main", "feature", "--engine", "gemini"],
+    ["main", "feature", "--credential=token"],
+    ["main", "feature", "--effort", "low"],
+    ["main", "feature", "--format", "yaml"],
+    ["main", "feature", "--repository", "acme"],
+    ["main", "feature", "--repository", "acme/service/extra"],
+    ["main", "feature", "--repository", "/service"],
+  ]) {
+    assert.equal(parseReviewLocalArguments(argv), null, JSON.stringify(argv));
+  }
+});
+
+test("a local review prints Markdown with the plan body and the local run footer", async () => {
+  const h = harness(
+    new InProcessReviewAdapter((request) => fixtureReviewOutput(request, [diffFinding(request)])),
+  );
+  const result = await run(h);
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(h.adapter.requests.length, 1);
+  assert.match(result.stdout, /\n## Inline findings\n\n### `src\/publisher\.ts:12` \(RIGHT\)\n/u);
+  assert.match(result.stdout, /\n---\n\n## Local run\n\n- Verdict: CHANGES_REQUIRED\n/u);
+  assert.match(result.stdout, /\n- Reasons: /u);
+  assert.match(
+    result.stdout,
+    /\n- Revision: [0-9a-f]{40}\.\.[0-9a-f]{40} \(merge base [0-9a-f]{40}\)\n/u,
+  );
+  assert.match(result.stdout, /\n- Engine: codex, deterministic-fixture, high, none\n/u);
+  assert.match(
+    result.stdout,
+    new RegExp(`\\n- Images: provider ${imageId}, compute ${imageId}\\n`, "u"),
+  );
+  assert.match(result.stdout, /\n- Tool calls: 4 \(repo_read 2, repo_diff 1, repo_shell 1\)\n/u);
+  assert.match(result.stdout, /\n- Duration: (?:\d+m )?\d+s \(\d+ ms\)\n/u);
+  assert.match(result.stdout, /\n- Tokens: weighted 1234, output 56\n/u);
+  assert.match(result.stdout, /\n- Cost: unmeasured \(per-token provider billing\)\n/u);
+  assert.ok(result.stdout.includes(intentReason));
+  assert.ok(result.stdout.includes(`github_pull_request_context (${omissionReason})`));
+  assert.doesNotMatch(result.stdout, /- Passes:/u);
+  assert.doesNotMatch(result.stdout, /review-local:|https:\/\/github\.com/u);
+  assert.match(result.stderr, /^review-local: /mu);
+  assert.equal(h.cleaned.count, 1);
+  assertStateRemoved(h);
+});
+
+test("JSON output is one document with every frozen key and no published confidence", async () => {
+  const h = harness(
+    new InProcessReviewAdapter((request) => fixtureReviewOutput(request, [diffFinding(request)])),
+  );
+  const result = await run(h, { format: "json" });
+  assert.equal(result.code, 0, result.stderr);
+  const document = JSON.parse(result.stdout) as Record<string, unknown>;
+  assert.deepEqual(Object.keys(document), [
+    "verdict",
+    "reasonCodes",
+    "repository",
+    "baseSha",
+    "headSha",
+    "mergeBaseSha",
+    "engine",
+    "usage",
+    "toolCalls",
+    "durationMs",
+    "passes",
+    "context",
+    "findings",
+    "suppressedFindings",
+    "inlineComments",
+    "markdown",
+  ]);
+  const request = h.adapter.requests[0];
+  assert.ok(request !== undefined);
+  assert.equal(document.verdict, "CHANGES_REQUIRED");
+  assert.equal(document.repository, "acme/service");
+  assert.equal(document.headSha, request.headSha);
+  assert.equal(document.mergeBaseSha, request.mergeBaseSha);
+  assert.deepEqual(document.engine, {
+    provider: "codex",
+    adapterId: "fixture",
+    model: "deterministic-fixture",
+    effort: "high",
+    credentialMode: "none",
+    providerImage: imageId,
+    computeImage: imageId,
+  });
+  // The adapter reports costMicrounits 0; an unmeasured cost must not read as a free run.
+  assert.deepEqual(document.usage, {
+    weightedTokens: 1234,
+    toolCalls: 1,
+    outputTokens: 56,
+    costMicrounits: null,
+    costMeasured: false,
+  });
+  assert.deepEqual(document.toolCalls, {
+    total: 4,
+    byTool: { repo_read: 2, repo_diff: 1, repo_shell: 1 },
+  });
+  assert.ok(typeof document.durationMs === "number" && document.durationMs > 0);
+  assert.deepEqual(document.passes, { configured: 1, executed: 1 });
+  const context = document.context as {
+    intent: unknown;
+    omissions: readonly { subject: string }[];
+  };
+  assert.deepEqual(context.intent, { status: "missing", reason: intentReason });
+  assert.deepEqual(
+    context.omissions.filter(({ subject }) => subject === "github_pull_request_context"),
+    [{ subject: "github_pull_request_context", reason: omissionReason, material: false }],
+  );
+  const findings = document.findings as readonly Record<string, unknown>[];
+  assert.equal(findings.length, 1);
+  assert.equal(findings[0]?.title, "Publishing before the outbox write loses the row");
+  assert.equal(JSON.stringify(document.findings).includes("confidence"), false);
+  assert.deepEqual(document.suppressedFindings, []);
+  const inline = document.inlineComments as readonly Record<string, unknown>[];
+  assert.deepEqual(
+    inline.map(({ path, line, side }) => ({ path, line, side })),
+    [{ path: "src/publisher.ts", line: 12, side: "RIGHT" }],
+  );
+  assert.ok(String(document.markdown).includes("## Local run"));
+  assert.equal(result.stdout.includes("review-local:"), false);
+  assertStateRemoved(h);
+});
+
+test("the engine request carries honest local context without a fabricated pull request", async () => {
+  const h = harness(new InProcessReviewAdapter(cleanOutput));
+  const result = await run(h);
+  assert.equal(result.code, 0, result.stderr);
+  const request = h.adapter.requests[0];
+  assert.ok(request !== undefined);
+  const manifest = request.contextManifest as {
+    target: { number: number; title: string; body: string };
+    intent: unknown;
+    omissions: readonly { subject: string; reason: string; material: boolean }[];
+    sources: readonly { provenance: { provider: string } }[];
+  };
+  assert.equal(manifest.target.number, 1);
+  assert.equal(manifest.target.title, `Local review of ${request.headSha}`);
+  assert.equal(manifest.target.body, "");
+  assert.deepEqual(manifest.intent, { status: "missing", reason: intentReason });
+  assert.ok(
+    manifest.omissions.some(
+      ({ subject, reason, material }) =>
+        subject === "github_pull_request_context" && reason === omissionReason && !material,
+    ),
+  );
+  assert.equal(
+    manifest.sources.some(({ provenance }) => provenance.provider === "github"),
+    false,
+  );
+  const serialized = JSON.stringify(request);
+  assert.equal(serialized.includes("Local semantic review."), false);
+  assert.equal(request.prompt.content.includes("Local semantic review."), false);
+  assert.equal(request.outputLanguage, "en");
+  assert.equal(request.budgets.maxCostMicrounits, 0);
+  assert.match(result.stdout, /- Verdict: CLEAN\n/u);
+  assertStateRemoved(h);
+});
+
+test("an unresolvable revision fails before any engine work and leaves stdout empty", async () => {
+  const h = harness(new InProcessReviewAdapter(cleanOutput));
+  const result = await run(h, { base: "does-not-exist" });
+  assert.equal(result.code, 1);
+  assert.equal(result.stdout, "");
+  assert.match(result.stderr, /review-local failed: revision "does-not-exist" does not resolve/u);
+  assert.equal(h.adapter.requests.length, 0);
+  assertStateRemoved(h);
+});
+
+test("an engine failure ends the run with its failure code and still cleans up", async () => {
+  const h = harness(
+    new InProcessReviewAdapter(
+      cleanOutput,
+      new EngineExecutionError("provider is unreachable", "provider_unavailable"),
+    ),
+  );
+  const result = await run(h);
+  assert.equal(result.code, 1);
+  assert.equal(result.stdout, "");
+  assert.match(
+    result.stderr,
+    /review-local failed: engine failure provider_unavailable: .*provider is unreachable/u,
+  );
+  assert.equal(h.adapter.requests.length, 1);
+  assert.equal(h.cleaned.count, 1);
+  assertStateRemoved(h);
+});
+
+test("invalid model output is a technical failure without a fallback", async () => {
+  const h = harness(new InProcessReviewAdapter(() => ({ schema_version: "review.v5" })));
+  const result = await run(h, { format: "json" });
+  assert.equal(result.code, 1);
+  assert.equal(result.stdout, "");
+  assert.match(
+    result.stderr,
+    /review-local failed: invalid_model_output: review validation failed/u,
+  );
+  assert.equal(h.adapter.requests.length, 1);
+  assertStateRemoved(h);
+});
+
+test("a known credential in model output is refused and never printed", async () => {
+  const h = harness(
+    new InProcessReviewAdapter((request) => ({
+      ...cleanOutput(request),
+      summary: `Leaked ${credentialValue}`,
+    })),
+  );
+  const result = await run(h);
+  assert.equal(result.code, 1);
+  assert.equal(result.stdout, "");
+  assert.match(result.stderr, /review-local failed: invalid_model_output/u);
+  assert.equal(result.stderr.includes(credentialValue), false);
+  assertStateRemoved(h);
+});
+
+test("a finding the coordinator rejects is quarantined in both formats, not listed as a finding", async () => {
+  const offDiffTitle = "The first export is never imported";
+  const output = (request: ReviewEngineRequest) =>
+    fixtureReviewOutput(request, [
+      diffFinding(request),
+      {
+        ...fixtureReviewFinding(request, offDiffTitle),
+        // Line 1 lies outside the only hunk, so the typed diff location fails validation.
+        location: { type: "diff", path: "src/publisher.ts", side: "RIGHT", line: 1 },
+      },
+    ]);
+  const json = harness(new InProcessReviewAdapter(output));
+  const jsonResult = await run(json, { format: "json" });
+  assert.equal(jsonResult.code, 0, jsonResult.stderr);
+  const document = JSON.parse(jsonResult.stdout) as {
+    readonly verdict: string;
+    readonly reasonCodes: readonly string[];
+    readonly findings: readonly { readonly title: string }[];
+    readonly suppressedFindings: readonly {
+      readonly reason: string;
+      readonly finding: Record<string, unknown>;
+    }[];
+    readonly inlineComments: readonly { readonly line: number }[];
+  };
+  assert.equal(document.verdict, "INSUFFICIENT_EVIDENCE");
+  assert.ok(document.reasonCodes.includes("rejected_candidate"));
+  assert.deepEqual(
+    document.findings.map(({ title }) => title),
+    ["Publishing before the outbox write loses the row"],
+  );
+  assert.deepEqual(
+    document.suppressedFindings.map(({ reason, finding }) => ({ reason, title: finding.title })),
+    [{ reason: "rejected_candidate", title: offDiffTitle }],
+  );
+  assert.equal("confidence" in (document.suppressedFindings[0]?.finding ?? {}), false);
+  assert.deepEqual(
+    document.inlineComments.map(({ line }) => line),
+    [12],
+  );
+  const markdown = harness(new InProcessReviewAdapter(output));
+  const markdownResult = await run(markdown);
+  assert.equal(markdownResult.code, 0, markdownResult.stderr);
+  const quarantine = markdownResult.stdout.indexOf(
+    "quarantined: typed location or evidence failed validation",
+  );
+  assert.ok(quarantine >= 0, markdownResult.stdout);
+  assert.ok(markdownResult.stdout.lastIndexOf(offDiffTitle, quarantine) >= 0);
+  assertStateRemoved(markdown);
+});
+
+test("a credential held only by an exact-base instruction file stops the run before inference", async () => {
+  const baseOnlyCredential = "sk-ant-review-local-base-only-credential-0123456789";
+  const repository = mkdtempSync(join(tmpdir(), "grom-review-local-base-secret-"));
+  try {
+    git(repository, ["init", "-q", "-b", "main"]);
+    writeFileSync(
+      join(repository, "AGENTS.md"),
+      `# Rules\n\nUse the key ${baseOnlyCredential} for the sandbox.\n`,
+    );
+    writeFileSync(join(repository, "main.ts"), "export const value = 1;\n");
+    git(repository, ["add", "."]);
+    git(repository, ["commit", "-q", "-m", "base"]);
+    writeFileSync(join(repository, "AGENTS.md"), "# Rules\n\nAsk for a sandbox key.\n");
+    writeFileSync(join(repository, "main.ts"), "export const value = 2;\n");
+    git(repository, ["commit", "-q", "-am", "head"]);
+    const h = harness(new InProcessReviewAdapter(cleanOutput), {
+      ANTHROPIC_API_KEY: baseOnlyCredential,
+    });
+    const result = await run(h, { repoRoot: repository });
+    assert.equal(result.code, 1);
+    assert.equal(result.stdout, "");
+    assert.match(
+      result.stderr,
+      /review-local failed: the prepared review input contains a known credential value\n/u,
+    );
+    assert.equal(result.stderr.includes(baseOnlyCredential), false);
+    // Neither credential state nor a provider adapter exists when the input is refused.
+    assert.deepEqual(h.stateRoots, []);
+    assert.equal(h.adapter.requests.length, 0);
+    assertStateRemoved(h);
+  } finally {
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
+
+test("a credential deleted from a source file in the diff stops the run before inference", async () => {
+  const deletedCredential = "sk-ant-review-local-deleted-diff-credential-0123456789";
+  const repository = mkdtempSync(join(tmpdir(), "grom-review-local-diff-secret-"));
+  try {
+    git(repository, ["init", "-q", "-b", "main"]);
+    writeFileSync(
+      join(repository, "config.ts"),
+      `export const sandboxKey = ${JSON.stringify(deletedCredential)};\n`,
+    );
+    git(repository, ["add", "."]);
+    git(repository, ["commit", "-q", "-m", "base"]);
+    writeFileSync(join(repository, "config.ts"), 'export const sandboxKey = "redacted";\n');
+    git(repository, ["commit", "-q", "-am", "head"]);
+    const h = harness(new InProcessReviewAdapter(cleanOutput), {
+      ANTHROPIC_API_KEY: deletedCredential,
+    });
+    const result = await run(h, { repoRoot: repository });
+    assert.equal(result.code, 1);
+    assert.equal(result.stdout, "");
+    assert.match(
+      result.stderr,
+      /review-local failed: the prepared review input contains a known credential value\n/u,
+    );
+    assert.equal(result.stderr.includes(deletedCredential), false);
+    assert.deepEqual(h.stateRoots, []);
+    assert.equal(h.adapter.requests.length, 0);
+    assertStateRemoved(h);
+  } finally {
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
+
+test("revision lookup in a partial clone never reaches the promisor remote", async () => {
+  const root = mkdtempSync(join(tmpdir(), "grom-review-local-promisor-"));
+  try {
+    const repository = join(root, "repository");
+    const marker = join(root, "remote-contacted");
+    const remoteHelper = join(root, "remote.sh");
+    mkdirSync(repository);
+    git(repository, ["init", "-q", "-b", "main"]);
+    writeFileSync(join(repository, "main.ts"), "export const value = 1;\n");
+    git(repository, ["add", "."]);
+    git(repository, ["commit", "-q", "-m", "base"]);
+    writeFileSync(remoteHelper, `#!/bin/sh\ntouch "${marker}"\n`);
+    chmodSync(remoteHelper, 0o755);
+    // A promisor remote whose transport leaves a marker whenever Git tries to contact it.
+    for (const [key, value] of [
+      ["remote.origin.url", `ext::${remoteHelper}`],
+      ["remote.origin.promisor", "true"],
+      ["remote.origin.partialclonefilter", "blob:none"],
+      ["extensions.partialClone", "origin"],
+      ["protocol.ext.allow", "always"],
+    ] as const) {
+      git(repository, ["config", key, value]);
+    }
+    const missing = "1".repeat(40);
+    const lookup = ["rev-parse", "--verify", "--quiet", `${missing}^{commit}`];
+    // Control: without the local guard the same lookup does contact the promisor remote.
+    assert.throws(() => execFileSync("git", lookup, { cwd: repository, stdio: "ignore" }));
+    assert.equal(existsSync(marker), true, "an unguarded lookup lazy-fetches from the promisor");
+    rmSync(marker);
+    const h = harness(new InProcessReviewAdapter(cleanOutput));
+    const result = await run(h, { repoRoot: repository, base: missing });
+    assert.equal(result.code, 1);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, /review-local failed: revision "1{40}" does not resolve/u);
+    assert.equal(existsSync(marker), false, "the guarded lookup contacted the promisor remote");
+    assert.equal(h.adapter.requests.length, 0);
+    assertStateRemoved(h);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("configured multiple passes still execute exactly one pass and disclose it", async () => {
+  const configDirectory = mkdtempSync(join(tmpdir(), "grom-review-local-config-"));
+  try {
+    const configPath = join(configDirectory, "grom.yaml");
+    writeFileSync(configPath, "version: 1\nreview:\n  passes: 2\n");
+    const markdown = harness(new InProcessReviewAdapter(cleanOutput));
+    const markdownResult = await run(markdown, { config: configPath });
+    assert.equal(markdownResult.code, 0, markdownResult.stderr);
+    assert.equal(markdown.adapter.requests.length, 1);
+    assert.equal(markdown.adapter.requests[0]?.reviewPass, undefined);
+    assert.match(markdownResult.stdout, /\n- Passes: configured 2, executed 1\n/u);
+    assert.match(markdownResult.stderr, /review\.passes is 2; review-local executes exactly one/u);
+    const json = harness(new InProcessReviewAdapter(cleanOutput));
+    const jsonResult = await run(json, { config: configPath, format: "json" });
+    assert.equal(jsonResult.code, 0, jsonResult.stderr);
+    assert.equal(json.adapter.requests.length, 1);
+    assert.deepEqual(JSON.parse(jsonResult.stdout).passes, { configured: 2, executed: 1 });
+    assertStateRemoved(json);
+  } finally {
+    rmSync(configDirectory, { recursive: true, force: true });
+  }
+});
+
+test("incomplete coverage yields INSUFFICIENT_EVIDENCE in both formats with exit code 0", async () => {
+  const incomplete = (request: ReviewEngineRequest) => {
+    const output = cleanOutput(request);
+    const coverage = output.coverage as Record<string, unknown>;
+    return {
+      ...output,
+      conclusion: "INSUFFICIENT_EVIDENCE",
+      risk: "medium",
+      coverage: { ...coverage, status: "partial" },
+    };
+  };
+  const markdown = harness(new InProcessReviewAdapter(incomplete));
+  const markdownResult = await run(markdown);
+  assert.equal(markdownResult.code, 0, markdownResult.stderr);
+  assert.match(markdownResult.stdout, /\n- Verdict: INSUFFICIENT_EVIDENCE\n/u);
+  const json = harness(new InProcessReviewAdapter(incomplete));
+  const jsonResult = await run(json, { format: "json" });
+  assert.equal(jsonResult.code, 0, jsonResult.stderr);
+  assert.equal(JSON.parse(jsonResult.stdout).verdict, "INSUFFICIENT_EVIDENCE");
+  assertStateRemoved(json);
+});

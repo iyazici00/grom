@@ -1,5 +1,17 @@
 # Local Evaluation Stand
 
+## Stand vs. `grom review-local`
+
+`grom review-local <base> <head>` is the shipped operator command for trying a review on any repository; see [5-Minute Local Test-Drive](../README.md#5-minute-local-test-drive). The stand (`npm run stand`) remains the maintainer tool for measuring review-quality changes: the eval corpus, recorded pull request context, prior-finding and reconsideration inputs, staged output, and snapshots. Changes to review context, prompts, budgets, models, or effort are still evaluated with the stand.
+
+The differences that matter:
+
+- **Pull request context.** The stand injects recorded or placeholder pull request context. `review-local` supplies none: it declares intent as missing and records a non-material `github_pull_request_context` omission, so a conclusion that needs the intent becomes `INSUFFICIENT_EVIDENCE`.
+- **Images.** The stand requires digest-pinned `GROM_STAND_*_IMAGE` variables. `review-local` accepts a tag, `<repo>@sha256:<digest>`, or an image ID and resolves it to the local image ID, pulling only with `--pull`.
+- **Output.** The stand prints stage JSON (`source`, `context`, `review`, `eval`, and others). `review-local` prints the rendered Review with a local run footer, or one JSON document with `--format json`.
+
+## Stand Overview
+
 The local evaluation stand (`scripts/local-stand.mjs`) runs real agentic PR review, Issue analysis, or Issue specification against a local Git repository without touching GitHub.
 
 PR review uses the same exact-base policy, exact-head checkout, `context-manifest.v4`, `review.v5`, provider adapters, controller tools, and coverage validator as the production path. Issue specification reconstructs the nested production triage manifest and specification context manifest. GitHub metadata is supplied by a local adapter, and no Reviews or Check Runs are published.

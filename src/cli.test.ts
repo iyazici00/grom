@@ -23,6 +23,7 @@ test("grom --help prints the stable CLI header", () => {
   assert.match(result.stdout, /^GROM\n\nUsage:\n {2}grom \[options\]/);
   assert.match(result.stdout, /grom serve/);
   assert.match(result.stdout, /grom init --directory/);
+  assert.match(result.stdout, /grom review-local <base> <head> \[--repo-root <path>\]/);
   assert.match(result.stdout, /-h, --help\s+Show help/);
   assert.match(result.stdout, /-v, --version\s+Show version/);
   assert.equal(result.stderr, "");
@@ -189,6 +190,36 @@ test("grom serve fails before listening when required configuration is absent", 
   assert.equal(result.status, 1);
   assert.equal(result.stdout, "");
   assert.match(result.stderr, /Serve failed: GROM_DATABASE_PATH is required/);
+});
+
+test("grom review-local --help prints its usage without touching Git, Docker, or credentials", () => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-review-local-cli-"));
+  try {
+    for (const argv of [["--help"], ["-h"], ["HEAD~1", "HEAD", "--help"]]) {
+      const result = spawnSync(process.execPath, [cliPath, "review-local", ...argv], {
+        encoding: "utf8",
+        cwd: directory,
+        env: { PATH: "" },
+      });
+      assert.equal(result.status, 0, `${argv.join(" ")}: ${result.stderr}`);
+      assert.match(result.stdout, /^Usage: grom review-local <base> <head> /u);
+      assert.equal(result.stderr, "");
+      assert.deepEqual(readdirSync(directory), []);
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("grom review-local rejects malformed arguments with its usage on stderr", () => {
+  for (const argv of [[], ["HEAD~1"], ["HEAD~1", "HEAD", "--unknown", "value"]]) {
+    const result = spawnSync(process.execPath, [cliPath, "review-local", ...argv], {
+      encoding: "utf8",
+    });
+    assert.equal(result.status, 2, JSON.stringify(argv));
+    assert.equal(result.stdout, "", JSON.stringify(argv));
+    assert.match(result.stderr, /^Usage: grom review-local <base> <head> /u, JSON.stringify(argv));
+  }
 });
 
 test("grom rejects unsupported arguments", () => {

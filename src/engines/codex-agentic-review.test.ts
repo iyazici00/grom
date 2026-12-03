@@ -352,7 +352,8 @@ const verifiedAppServer =
   "--config 'approval_policy=\"never\"' --config 'cli_auth_credentials_store=\"file\"' " +
   "--config features.shell_tool=false --config 'default_permissions=\"grom-provider-control-plane\"' " +
   '--config \'permissions.grom-provider-control-plane.filesystem={":minimal"="read","/tmp/codex-home"="deny"}\' ' +
-  "--config permissions.grom-provider-control-plane.network.enabled=false --config agents.enabled=false";
+  "--config permissions.grom-provider-control-plane.network.enabled=false --config agents.enabled=false " +
+  "--config project_doc_max_bytes=0";
 
 const subscriptionCommand = [
   "codex",
@@ -371,6 +372,8 @@ const subscriptionCommand = [
   "permissions.grom-provider-control-plane.network.enabled=false",
   "--config",
   "agents.enabled=false",
+  "--config",
+  "project_doc_max_bytes=0",
 ];
 
 function containerResult(

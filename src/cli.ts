@@ -13,6 +13,10 @@ Usage:
   grom support-bundle --run <id>
   grom backup --output <file>
   grom restore --input <file> --database <new-path>
+  grom review-local <base> <head> [--repo-root <path>] [--engine codex|claude]
+      [--credential api_key|subscription|gateway] [--model <id>]
+      [--effort medium|high|xhigh] [--config <path>] [--format markdown|json]
+      [--image <ref>] [--compute-image <ref>] [--pull] [--repository <owner/name>]
 
 Options:
   -h, --help     Show help
@@ -235,6 +239,17 @@ if (isHelp) {
       );
       process.exitCode = 1;
     }
+  }
+} else if (firstArg === "review-local") {
+  const reviewLocal = await import("./review-local.js");
+  const parsed = reviewLocal.parseReviewLocalArguments(args.slice(1));
+  if (parsed === "help") {
+    process.stdout.write(reviewLocal.reviewLocalUsage);
+  } else if (parsed === null) {
+    process.stderr.write(reviewLocal.reviewLocalUsage);
+    process.exitCode = 2;
+  } else {
+    process.exitCode = await reviewLocal.runReviewLocal(parsed);
   }
 } else if (unsupportedMutationCommands.has(firstArg)) {
   process.stderr.write(`Unsupported mutating command: ${firstArg}\n`);
