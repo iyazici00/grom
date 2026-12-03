@@ -33,6 +33,7 @@ const allowedRootMarkdown = new Set([
   "CODE_OF_CONDUCT.md",
   "SECURITY.md",
   "CHANGELOG.md",
+  "ROADMAP.md",
 ]);
 
 // Sections moved to dedicated documents; duplicating their headings or archive paths in contract files is forbidden.

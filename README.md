@@ -367,16 +367,18 @@ Control GROM directly from GitHub issue and PR comments (alongside automatic Git
 | [`docs/self-hosting.md`](docs/self-hosting.md) | End-to-end Docker deployment, GitHub App setup, and operations |
 | [`docs/configuration.md`](docs/configuration.md) | `.grom/grom.yaml`, repository registry, and environment variables |
 | [`docs/providers.md`](docs/providers.md) | Claude and Codex container engines, models, and auth modes |
+| [`docs/contributing-providers.md`](docs/contributing-providers.md) | How to add a provider adapter: integration surface, invariants, and verification |
 | [`docs/architecture.md`](docs/architecture.md) | Runtime pipeline, trust boundaries, SQLite outbox, and isolation |
 | [`docs/product/review-invariants.md`](docs/product/review-invariants.md) | Behavioral PR review contract |
 | [`docs/product/issue-flow.md`](docs/product/issue-flow.md) | Issue triage and specification workflow |
 | [`docs/product/request-lifecycle.md`](docs/product/request-lifecycle.md) | End-to-end webhook, queue, execution, and publication lifecycle |
 | [`docs/local-stand.md`](docs/local-stand.md) | Maintainer evaluation stand and how it differs from `grom review-local` |
+| [`ROADMAP.md`](ROADMAP.md) | Directional priorities and constitutional non-goals |
 | [`CHANGELOG.md`](CHANGELOG.md) | Release notes for `0.16.0` |
 
 ## Contributing & Governance
 
-We welcome issues, bug reports, and pull requests! Please read [`CONTRIBUTING.md`](CONTRIBUTING.md) and our [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) before opening a PR.
+We welcome issues, bug reports, and pull requests! Please read [`CONTRIBUTING.md`](CONTRIBUTING.md) and our [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) before opening a PR. [`ROADMAP.md`](ROADMAP.md) shows where the project is heading, and [`docs/contributing-providers.md`](docs/contributing-providers.md) explains how to add a provider adapter.
 
 Contributors need Node.js 24. All commits require a Developer Certificate of Origin sign-off (`git commit -s`), and local changes must pass:
 
