@@ -228,6 +228,20 @@ docker run --rm --user "$(id -u):$(id -g)" \
   init --directory /out --host-state-path "$PWD/grom-instance/data"
 ```
 
+To register the GitHub App in the same step instead of creating it by hand, run this in place of the `init` above (after the same `mkdir`). The browser runs on the host, so publish the callback port on loopback and let the server bind all interfaces inside the container:
+
+```bash
+docker run --rm --user "$(id -u):$(id -g)" \
+  -p 127.0.0.1:8788:8788 \
+  -v "$PWD/grom-instance:/out" \
+  ghcr.io/onecraft-ai/grom@sha256:<digest> \
+  init --directory /out --host-state-path "$PWD/grom-instance/data" \
+  --github-app --bind-host 0.0.0.0 --port 8788 --public-port 8788 \
+  --webhook-url https://grom.example.com/webhooks/github
+```
+
+Open the `http://127.0.0.1:8788/start/<token>` URL it prints (valid for this run only), confirm the App on GitHub, then install the App on your repositories from its **Install App** page (`<htmlUrl>/installations/new`). GROM writes the App key and webhook secret to `secrets/` and creates `.env` with `GROM_GITHUB_APP_ID` filled in. Running plain `init` again later is harmless: it never overwrites existing files. Options, the manual alternative, and the required permissions are in [`docs/self-hosting.md`](docs/self-hosting.md#1-create-the-github-app).
+
 Inside the container `init` sees the instance only as the bind mount `/out`, so `--host-state-path` tells it where `data/` lives on the Docker host. It is written to `GROM_HOST_STATE_PATH` in `.env.example`, together with the database, log, and provider-home paths derived from it. The path must be absolute and free of whitespace and of `$ : , ' " \ #`, which Compose would reinterpret in `.env` or in the bind mount; `init` refuses such a path before creating anything.
 
 *(Alternatively, copy [`deploy/reference/`](deploy/reference/README.md), where the Compose service is named `coordinator`.)*
@@ -253,20 +267,25 @@ docker image inspect --format '{{.Id}}' grom-claude:0.16.0
 ### 3. Configure & Start the Stack
 
 ```bash
-cp .env.example .env
+[ -e .env ] || cp .env.example .env   # keeps the .env created by --github-app
 # Set OPENAI_API_KEY (Codex) and/or ANTHROPIC_API_KEY (Claude),
-# GROM_UID=$(id -u), GROM_GID=$(id -g), DOCKER_GID, GROM_GITHUB_APP_ID,
+# GROM_UID=$(id -u), GROM_GID=$(id -g), DOCKER_GID, GROM_GITHUB_APP_ID (set by --github-app),
 # GROM_CODEX_IMAGE=ghcr.io/onecraft-ai/grom-codex@sha256:<digest> (digest required),
 # GROM_IMAGE=ghcr.io/onecraft-ai/grom@sha256:<digest> (required: compose.yaml has no default image),
 # uncomment GROM_CLAUDE_IMAGE=sha256:<image-id> if you built the Claude image,
-# place GitHub App private key & webhook secret in ./secrets/,
-# and replace REPLACE IDs in config/repositories.json.
+# and, for a manually created App, place its private key & webhook secret in ./secrets/.
+docker run --rm --user "$(id -u):$(id -g)" \
+  -v "$PWD:/out" \
+  ghcr.io/onecraft-ai/grom@sha256:<digest> \
+  discover-repos --directory /out --output /out/config/repositories.json --force
 docker compose up -d
 ```
 
+`discover-repos` replaces the placeholder `config/repositories.json` with the repositories the App's installation can access, looked up with only the App ID and private key. Pass `--repo owner/name` to serve a subset (required above 100 repositories) and `--installation-id <id>` when the App has several installations; see [`docs/self-hosting.md`](docs/self-hosting.md#4-configure-env-and-configrepositoriesjson) for all options and the manual format.
+
 The generated `config/grom.yaml` connects both providers with `credential: api_key` (Claude stays disabled until you set `enabled: true`). Keep `.env` at mode `0600` and never commit it. Subscription homes and an Anthropic-compatible gateway remain supported alternatives; see [`docs/providers.md`](docs/providers.md).
 
-See [`docs/self-hosting.md`](docs/self-hosting.md) for GitHub App permissions, webhook events, reverse-proxy setup (`Caddyfile.fragment`), and image provenance verification.
+See [`docs/self-hosting.md`](docs/self-hosting.md) for GitHub App permissions, webhook events, manual App creation, reverse-proxy setup (`Caddyfile.fragment`), and image provenance verification.
 
 ### Building from Source (or Pre-Release Checkout)
 
@@ -284,7 +303,7 @@ docker run --rm --user "$(id -u):$(id -g)" \
 docker image inspect --format '{{.Id}}' grom-codex:local
 ```
 
-Then continue with step 3 from `cd grom-instance`, using the local images in `.env`: `GROM_IMAGE=grom:local` and `GROM_CODEX_IMAGE=sha256:<image-id>`, the ID printed by the last command (provider images are accepted only by digest or image ID, never by tag). For the optional Claude image, set `GROM_CLAUDE_CONTEXT` to the absolute path of the `grom` checkout instead of the Git URL.
+Add `-p 127.0.0.1:8788:8788` and the `--github-app` options from step 1 to that `init` to register the App the same way. Then continue with step 3 from `cd grom-instance`, using `grom:local` for `discover-repos` and the local images in `.env`: `GROM_IMAGE=grom:local` and `GROM_CODEX_IMAGE=sha256:<image-id>`, the ID printed by the last command (provider images are accepted only by digest or image ID, never by tag). For the optional Claude image, set `GROM_CLAUDE_CONTEXT` to the absolute path of the `grom` checkout instead of the Git URL.
 
 ### 4. Verify with Operator Diagnostics
 

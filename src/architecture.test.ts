@@ -291,7 +291,7 @@ test("content write permission belongs exclusively to the own-thread resolution 
     .filter((path) => !path.endsWith(".test.ts"))
     .filter((path) => readFileSync(path, "utf8").includes('contents: "write"'))
     .map((path) => relative(".", path));
-  assert.deepEqual(writers, ["src/operator.ts", "src/serve.ts"]);
+  assert.deepEqual(writers, ["src/github-app-manifest.ts", "src/operator.ts", "src/serve.ts"]);
   const operator = readFileSync("src/operator.ts", "utf8");
   assert.equal(operator.split('contents: "write"').length, 2);
   assert.match(operator, /requiredPermissions[^}]+contents: "write"/u);
@@ -307,6 +307,22 @@ test("content write permission belongs exclusively to the own-thread resolution 
   const processor = readFileSync("src/live-review-processor.ts", "utf8");
   assert.equal(processor.split("this.#threadResolveApi").length, 3);
   assert.match(processor, /resolveClosedFindingThreads\(this\.#threadResolveApi, /u);
+  // The App manifest only grants the permission to the App at registration; that grant is what
+  // lets the operator check and the own-thread resolution token request it. The manifest flow
+  // must never mint or use an installation token, so runtime write tokens stay in the two files
+  // above.
+  const manifest = readFileSync("src/github-app-manifest.ts", "utf8");
+  assert.equal(manifest.split('contents: "write"').length, 2);
+  assert.match(manifest, /const githubAppManifestPermissions\b[^}]+contents: "write"/u);
+  assert.equal(manifest.split("githubAppManifestPermissions").length, 3);
+  assert.match(manifest, /default_permissions: \{ \.\.\.githubAppManifestPermissions \}/u);
+  assert.equal(manifest.includes("GitHubInstallationTokenProvider"), false);
+  assert.doesNotMatch(manifest, /from "\.\/github-app\.js"|import\("\.\/github-app\.js"\)/u);
+  assert.equal(manifest.includes("access_tokens"), false);
+  assert.doesNotMatch(manifest, /authorization/iu);
+  const discovery = readFileSync("src/discover-repos.ts", "utf8");
+  assert.match(discovery, /permissions: \{ metadata: "read" \}/u);
+  assert.equal(discovery.includes('"write"'), false);
 });
 
 test("only the Size-only adapter can mutate project metadata", () => {
