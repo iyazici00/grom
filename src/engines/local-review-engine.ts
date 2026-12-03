@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
@@ -340,10 +340,35 @@ export function createLocalReviewAdapter(input: {
       ),
     );
   let isolatedCodexHome: string | null = null;
+  let sourceCodexAuthPath: string | null = null;
+  let initialCodexAuthBytes: Buffer | null = null;
+  const syncRotatedCodexAuth = (): void => {
+    if (
+      isolatedCodexHome === null ||
+      sourceCodexAuthPath === null ||
+      initialCodexAuthBytes === null
+    ) {
+      return;
+    }
+    try {
+      const target = join(isolatedCodexHome, "auth.json");
+      const current = readFileSync(target);
+      if (Buffer.compare(current, initialCodexAuthBytes) === 0) return;
+      const parsed: unknown = JSON.parse(current.toString("utf8"));
+      if (parsed === null || Array.isArray(parsed) || typeof parsed !== "object") return;
+      writeFileSync(sourceCodexAuthPath, current, { mode: 0o600 });
+    } catch {
+      // Read-only bind mounts (:ro) or transient teardown states are best-effort here; the
+      // operator still gets the run outcome and temporary copy removal below runs unconditionally.
+    }
+  };
   const cleanup = (): void => {
     if (isolatedCodexHome === null) return;
+    syncRotatedCodexAuth();
     rmSync(isolatedCodexHome, { recursive: true, force: true });
     isolatedCodexHome = null;
+    sourceCodexAuthPath = null;
+    initialCodexAuthBytes = null;
   };
   const shared = {
     image: input.providerImage,
@@ -359,11 +384,14 @@ export function createLocalReviewAdapter(input: {
     if (input.provider === "codex") {
       if (input.credential === "subscription") {
         // Only auth.json is copied: the operator's Codex home may hold config, history, and other
-        // sessions that the provider container must never see.
+        // sessions that the provider container must never see. Codex ChatGPT refresh tokens are
+        // single-use, so any rotated token written to the isolated copy is persisted back on exit.
+        sourceCodexAuthPath = join(codexHomeDirectory(environment), "auth.json");
+        initialCodexAuthBytes = readFileSync(sourceCodexAuthPath);
         isolatedCodexHome = mkdtempSync(join(input.stateRoot, "codex-home-"));
         chmodSync(isolatedCodexHome, 0o700);
         const target = join(isolatedCodexHome, "auth.json");
-        copyFileSync(join(codexHomeDirectory(environment), "auth.json"), target);
+        writeFileSync(target, initialCodexAuthBytes, { mode: 0o600 });
         chmodSync(target, 0o600);
         adapter = new CodexSubscriptionEngine({
           ...shared,

@@ -4,6 +4,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -455,6 +456,42 @@ test("Codex subscription adapter isolates only auth.json and cleans up idempoten
   assert.deepEqual(readdirSync(stateRoot), []);
   created.cleanup();
   assert.deepEqual(readdirSync(stateRoot), []);
+});
+
+test("Codex subscription cleanup persists rotated auth.json and skips invalid updates", () => {
+  const home = codexHome();
+  const stateRoot = directory();
+  const sourceAuth = join(home, "auth.json");
+  const first = createLocalReviewAdapter({
+    provider: "codex",
+    credential: "subscription",
+    providerImage: imageA,
+    computeImage: imageB,
+    model: "gpt-fixture",
+    effort: "high",
+    environment: { CODEX_HOME: home },
+    stateRoot,
+  });
+  const firstIso = join(stateRoot, readdirSync(stateRoot)[0] as string, "auth.json");
+  const rotated = JSON.stringify({ tokens: { access_token: "fresh", refresh_token: "rotated" } });
+  writeFileSync(firstIso, rotated, { mode: 0o600 });
+  first.cleanup();
+  assert.equal(readFileSync(sourceAuth, "utf8"), rotated);
+
+  const second = createLocalReviewAdapter({
+    provider: "codex",
+    credential: "subscription",
+    providerImage: imageA,
+    computeImage: imageB,
+    model: "gpt-fixture",
+    effort: "high",
+    environment: { CODEX_HOME: home },
+    stateRoot,
+  });
+  const secondIso = join(stateRoot, readdirSync(stateRoot)[0] as string, "auth.json");
+  writeFileSync(secondIso, "{corrupt json", { mode: 0o600 });
+  second.cleanup();
+  assert.equal(readFileSync(sourceAuth, "utf8"), rotated);
 });
 
 test("adapter descriptors match every supported provider and credential pair", () => {

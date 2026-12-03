@@ -59,7 +59,8 @@ Options:
   --engine codex|claude      Provider; with the default api_key credential it may be inferred
                              when exactly one of OPENAI_API_KEY / ANTHROPIC_API_KEY is set
   --credential <mode>        api_key (default; OPENAI_API_KEY or ANTHROPIC_API_KEY),
-                             subscription (Codex auth.json in $CODEX_HOME or ~/.codex;
+                             subscription (Codex auth.json in $CODEX_HOME or ~/.codex — rotated
+                             tokens are written back when writable, keep host mounts read-write;
                              Claude GROM_CLAUDE_HOME), gateway (Claude only;
                              ANTHROPIC_BASE_URL plus ANTHROPIC_AUTH_TOKEN or
                              CLAUDE_CODE_OAUTH_TOKEN)

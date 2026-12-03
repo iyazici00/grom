@@ -161,10 +161,10 @@ rm -rf "$state"
 
 Claude with an API key: replace `-e OPENAI_API_KEY` with `-e ANTHROPIC_API_KEY` and use `--image grom-claude:0.16.0` (the image is built locally and never pulled).
 
-Codex with a ChatGPT subscription: replace `-e OPENAI_API_KEY` with the two lines below and add `--engine codex --credential subscription` after `review-local main HEAD`. Only `auth.json` is copied into the isolated state, and the copy is discarded after the run, so a token refresh Codex performs inside the container is not written back to your `auth.json`. A subscription may not offer the default review model: when the run fails with `The '<model>' model is not supported when using Codex with a ChatGPT account`, pass a model your plan lists, for example `--model gpt-6-sol`.
+Codex with a ChatGPT subscription: replace `-e OPENAI_API_KEY` with the two lines below and add `--engine codex --credential subscription` after `review-local main HEAD`. Only `auth.json` is copied into the isolated state. Because ChatGPT refresh tokens are single-use, `review-local` writes a rotated token back to the mounted `auth.json` on exit before deleting the temporary copy (keep the mount read-write without `:ro`, or use a dedicated `auth.json` / `OPENAI_API_KEY`). A subscription may not offer the default review model: when the run fails with `The '<model>' model is not supported when using Codex with a ChatGPT account`, pass a model your plan lists, for example `--model gpt-6-sol`.
 
 ```bash
-  -v "$HOME/.codex/auth.json:/codex/auth.json:ro" \
+  -v "$HOME/.codex/auth.json:/codex/auth.json" \
   -e CODEX_HOME=/codex \
 ```
 
