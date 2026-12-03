@@ -5,7 +5,7 @@
 
   <p>
     <a href="https://github.com/onecraft-ai/grom/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/onecraft-ai/grom/ci.yml?branch=main&amp;style=flat-square&amp;label=CI" alt="CI status" /></a>
-    <a href="https://github.com/onecraft-ai/grom/releases"><img src="https://img.shields.io/badge/version-0.16.0-0969DA?style=flat-square" alt="Version 0.16.0" /></a>
+    <a href="https://github.com/onecraft-ai/grom/releases"><img src="https://img.shields.io/badge/version-0.17.0-0969DA?style=flat-square" alt="Version 0.17.0" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-2DA44E?style=flat-square" alt="Apache-2.0 License" /></a>
     <img src="https://img.shields.io/badge/node-24-339933?style=flat-square&amp;logo=node.js&amp;logoColor=white" alt="Node.js 24" />
     <img src="https://img.shields.io/badge/containers-Docker%20hardened-2496ED?style=flat-square&amp;logo=docker&amp;logoColor=white" alt="Docker hardened" />
@@ -13,7 +13,9 @@
   </p>
 
   <p>
+    <a href="#see-grom-in-action">Live Examples</a> •
     <a href="#5-minute-local-test-drive">Local Test-Drive</a> •
+    <a href="#reproducible-local-benchmarks-grom-review-local">Benchmarks</a> •
     <a href="#quick-start">Quick Start</a> •
     <a href="#why-grom">Why GROM</a> •
     <a href="#architecture">Architecture</a> •
@@ -28,6 +30,18 @@
 **GROM** is a self-hosted GitHub App that runs **issue triage**, **specification drafting**, and **agentic pull request review** inside isolated provider containers on your own infrastructure.
 
 GitHub is the entire user interface — no external SaaS dashboard, no proprietary web portal, and no code leaving your host except to the AI provider you explicitly configure (**Claude** and/or **Codex**).
+
+## See GROM in Action
+
+Every link below opens a real, public GROM run on its own repository, [`onecraft-ai/grom`](https://github.com/onecraft-ai/grom): two-pass pull request reviews (`claude-opus-5-5`, `high` effort) and issue triage, published by the GitHub App exactly as shown.
+
+- **[PR #5: web-verified finding and a three-round delta (`grom review-local`)](https://github.com/onecraft-ai/grom/pull/5).** Round #1 used hosted web search to confirm an upstream report (`openai/codex-security#2243`) and flagged that discarding the copied Codex `auth.json` after a mid-run token refresh would sign the operator out of their host Codex login. Round #2 confirmed that fix and found that a failed write-back of the rotated token was swallowed silently. Round #3 ended with `✅ Everything looks good`, and GROM resolved all three of its inline threads.
+- **[PR #6: timeout race reproduced on the exact head (`init --github-app`, `discover-repos`)](https://github.com/onecraft-ai/grom/pull/6).** GROM ran the exact-head code in its offline compute container and reproduced a race in which the `--timeout-ms` deadline cancelled the manifest code exchange after GitHub had already created the App. Round #2 verified the fix and resolved the thread.
+- **[PR #7: documentation checked against the code (`ROADMAP.md`, provider guide)](https://github.com/onecraft-ai/grom/pull/7).** Over four rounds GROM compared the documented symbols and journal fields with the source (the usage fields behind `isZeroMeasuredUsage`, the `web_unsupported` journal payload, the scope of `durableRetryAllowed`) and resolved all five of its threads as the corrections landed.
+- **[PR #4: multi-arch GHCR release workflow and a Round #2 auto-resolve](https://github.com/onecraft-ai/grom/pull/4).** Round #1 noted that `README.md` and `docs/self-hosting.md` hardcoded the `grom-claude` version tag with no version-sync test. Round #2 resolved the thread after the follow-up push.
+- **[Issue #8: issue → triage → specification (`@anthropic-ai/sdk` adapter)](https://github.com/onecraft-ai/grom/issues/8#issuecomment-7383425505).** `/grom triage` explored the exact-base repository and the upstream Anthropic documentation and returned `needs_human` with its open design questions. Once the maintainer answered them, the next run moved to `ready_for_specification` and published a complete implementation specification that cites six Anthropic API documentation pages and the SDK repository as evidence. [Issue #13](https://github.com/onecraft-ai/grom/issues/13) shows a `needs_human` triage that audits every hardcoded `github.com` origin for GitHub Enterprise Server support.
+
+For single-pass local runs over the same history, including the ones that missed or failed, see [Reproducible Local Benchmarks](#reproducible-local-benchmarks-grom-review-local).
 
 ## Why GROM
 
@@ -111,21 +125,23 @@ For full trust boundaries, threat assumptions, and container hardening guarantee
 - **A provider credential:** `OPENAI_API_KEY` (Codex) or `ANTHROPIC_API_KEY` (Claude). A Codex subscription `auth.json` works as an alternative.
 - **The images, present locally before the run.** Provider and compute containers start digest-pinned with `--pull never`: GROM resolves each image you name to its local image ID (`sha256:...`) and pulls an absent image only when you pass `--pull`.
 
-GHCR images exist from `0.17.0` on (see the note under [Quick Start](#quick-start)). The current release, `0.16.0`, has none and predates this command, so until `0.17.0` is published, and for any unreleased checkout, build the coordinator and the Codex provider image from a GROM checkout. The commands below use these `:dev` tags:
+> **Prebuilt GHCR images require a published GitHub Release.** `0.17.0` is the first release published to GHCR (see the note under [Quick Start](#quick-start)). Until that release is published, or on any unreleased source checkout, skip the `docker pull` step below, build the `:dev` images from source first, and use `grom:dev` and `--image grom-codex:dev`.
+
+For an unreleased source checkout, or a version whose GitHub Release is not published yet, build the coordinator and the Codex provider image from that checkout:
 
 ```bash
 docker build -t grom:dev .
 docker build -t grom-codex:dev -f docker/codex.Dockerfile .
 ```
 
-From `0.17.0` on, pull the release images instead and use `ghcr.io/onecraft-ai/grom:<version>` and `--image ghcr.io/onecraft-ai/grom-codex:<version>` wherever the commands below say `grom:dev` and `grom-codex:dev`:
+Once a release (such as `0.17.0`) is published on GitHub, you can pull the release images instead and use `ghcr.io/onecraft-ai/grom:0.17.0` and `--image ghcr.io/onecraft-ai/grom-codex:0.17.0` wherever the commands below say `grom:dev` and `grom-codex:dev`:
 
 ```bash
-docker pull ghcr.io/onecraft-ai/grom:<version>
-docker pull ghcr.io/onecraft-ai/grom-codex:<version>   # or pass --pull to review-local
+docker pull ghcr.io/onecraft-ai/grom:0.17.0
+docker pull ghcr.io/onecraft-ai/grom-codex:0.17.0   # or pass --pull to review-local
 ```
 
-The Claude provider image is never published. Build `grom-claude:0.16.0` locally from a GROM checkout with the reference `compose.claude.yaml` (see [step 2](#2-pull-the-pinned-images)) and pass `--image grom-claude:0.16.0`:
+The Claude provider image is never published. Build `grom-claude:0.17.0` locally from a GROM checkout with the reference `compose.claude.yaml` (see [step 2](#2-pull-the-pinned-images)) and pass `--image grom-claude:0.17.0`:
 
 ```bash
 GROM_CLAUDE_CONTEXT="$PWD" \
@@ -159,7 +175,7 @@ rm -rf "$state"
 - `--group-add "$docker_gid"`: lets that user reach the Docker socket. The group is read from inside a container because that is where the coordinator opens the socket; on macOS (OrbStack, Docker Desktop) the host path is a link to a per-user socket, so `stat` on the host reports a different owner.
 - `-v /var/run/docker.sock:/var/run/docker.sock`: gives the container control of the host Docker daemon. This is the same trust the Compose deployment already requires.
 
-Claude with an API key: replace `-e OPENAI_API_KEY` with `-e ANTHROPIC_API_KEY` and use `--image grom-claude:0.16.0` (the image is built locally and never pulled).
+Claude with an API key: replace `-e OPENAI_API_KEY` with `-e ANTHROPIC_API_KEY` and use `--image grom-claude:0.17.0` (the image is built locally and never pulled).
 
 Codex with a ChatGPT subscription: replace `-e OPENAI_API_KEY` with the two lines below and add `--engine codex --credential subscription` after `review-local main HEAD`. Only `auth.json` is copied into the isolated state. Because ChatGPT refresh tokens are single-use, `review-local` writes a rotated token back to the mounted `auth.json` on exit before deleting the temporary copy (keep the mount read-write without `:ro`, or use a dedicated `auth.json` / `OPENAI_API_KEY`). A subscription may not offer the default review model: when the run fails with `The '<model>' model is not supported when using Codex with a ChatGPT account`, pass a model your plan lists, for example `--model gpt-6-sol`.
 
@@ -210,11 +226,42 @@ Exit codes: `0` a review was produced, whatever its verdict; `1` technical failu
 - The review consumes real provider usage on your key or subscription.
 - The verdict and findings are model output validated by the coordinator, not a CI gate.
 
+## Reproducible Local Benchmarks (`grom review-local`)
+
+These are eight sequential single-pass `grom review-local` runs over historical commit ranges of this repository, with every measured result listed, including the run that missed a real bug and the two that produced no review. Each run used the Codex provider with a ChatGPT subscription (`chatgpt_subscription`), model `gpt-6-sol`, `high` effort, GROM runner commit `5490559` (first row) or `0a2af8c` (rows 2–8), and local `grom-codex:dev` image `sha256:ec0247378417aabfd9684349ebde66835161f805cb04c6546ff4376f88f17c55`. A local run has no pull request description, so each review declared intent as missing.
+
+From a GROM source checkout (`npm ci && npm run build`, plus `docker build -t grom-codex:dev -f docker/codex.Dockerfile .`):
+
+```bash
+node dist/cli.js review-local <base> <head> --engine codex --credential subscription --model gpt-6-sol --image grom-codex:dev --format json
+```
+
+Once `0.17.0` release images are published, you can run the same arguments from `ghcr.io/onecraft-ai/grom:0.17.0` as shown in [Run from the Container](#run-from-the-container-no-nodejs-on-the-host) with `--image ghcr.io/onecraft-ai/grom-codex:0.17.0`.
+
+| Revision range (`onecraft-ai/grom`) | Change under review | Outcome | Tool calls | Duration | Weighted tokens (uncached input / cache-read input / output / reasoning) | Cost |
+| :--- | :--- | :--- | :---: | :---: | :---: | :--- |
+| `25f2590..4633528` (PR #1) | Gateway token redaction fix (`src/serve.ts`) | `CHANGES_REQUIRED`: flagged a gateway-token scrubbing defect at `src/serve.ts:572` | 69 | 174.7 s | 6,277 (4,257 / 104,192 / 1,377 / 643) | unmeasured (subscription) |
+| `4633528..129568f` (PR #2) | English review output configuration | `CLEAN`, as expected for this change | 28 | 95.3 s | 2,483 (461 / 55,936 / 1,534 / 488) | unmeasured (subscription) |
+| `129568f..90d26ed` (PR #3) | Direct `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` authentication | `CLEAN`, the same outcome as the live review of PR #3 | 78 | 250.6 s | 1,827 (298 / 135,936 / 1,222 / 307) | unmeasured (subscription) |
+| `90d26ed..b7d3f1a` (PR #4, round 1 head) | GHCR release workflow and container-first `init` | No review: CLI exited `1` with `process_failed` (container exited `137`) after the runtime perimeter refused an undeclared Codex `mcpToolCall` builtin item | n/a | n/a | n/a | n/a |
+| `30a1f0f..c4bd496` (PR #5, round 1 head) | `grom review-local`, initial head | `CLEAN`, with one policy finding quarantined as `policy_citation_not_verbatim`. **Missed** the single-use `auth.json` refresh bug that the live two-pass review with web search caught on [PR #5](https://github.com/onecraft-ai/grom/pull/5) | 46 | 198.1 s | 4,291 (413 / 103,040 / 2,326 / 1,552) | unmeasured (subscription) |
+| `5490559..733eaa5` (PR #6, round 1 head) | `init --github-app` and `discover-repos` | No review: CLI exited `1` before inference because a synthetic PEM private-key header in a test fixture tripped the `secretFreeReviewOutput` guard on the diff | n/a | n/a | n/a | n/a |
+| `45caa4b..5dda539` (PR #7, round 1 head) | `ROADMAP.md` and `docs/contributing-providers.md` | `CHANGES_SUGGESTED`: caught the wrong `EngineExecutionError` usage fields in `docs/contributing-providers.md` | 64 | 119.7 s | 1,891 (385 / 96,768 / 1,096 / 410) | unmeasured (subscription) |
+| `45caa4b..0a2af8c` (PR #7, merged) | Merged `ROADMAP.md` and provider guide | `CHANGES_SUGGESTED`: flagged `ROADMAP.md` for presenting the `grom-codex` GHCR image as already published before the `0.17.0` release | 54 | 103.8 s | 1,678 (403 / 97,408 / 937 / 338) | unmeasured (subscription) |
+
+How to read the table:
+
+- **The revision ranges and runner commits are exact; model behavior and newer `:dev`/release builds can differ.** Running the same revision range on a newer GROM checkout or provider image exercises the same contract with that build's behavior, and even on the same build model tool calls, tokens, duration, and findings are non-deterministic single observations rather than averages.
+- **Weighted tokens** are uncached input plus output plus reasoning tokens. Cache-read input is shown separately and is not part of the weighted total.
+- **Cost is `unmeasured (subscription)`.** A ChatGPT subscription run emits no dollar billing, and `review-local` reports cost as unmeasured rather than zero: `usage.costMicrounits` is `null` and `usage.costMeasured` is `false` ([Review Invariant 27](docs/product/review-invariants.md)).
+- **A single-pass local run is not the live GitHub review.** These runs used `gpt-6-sol` for one pass with no pull request description, linked issue, or discussion. The live `grom/review` runs linked in [See GROM in Action](#see-grom-in-action) used `claude-opus-5-5` for two independent passes with the full pull request context. The PR #5 row shows the difference: the single-pass local run came back `CLEAN`, while the live review confirmed the `auth.json` refresh bug with a web search and reported it.
+- **Failed runs are listed, not hidden.** The PR #4 and PR #6 rows ended without a review and without usage figures: the first as a technical `process_failed` when the runtime refused a provider builtin tool item it does not allow, the second before any inference when the secret guard rejected the prepared input.
+
 ## Quick Start
 
 To try a review on your own repository before installing the GitHub App, see [5-Minute Local Test-Drive](#5-minute-local-test-drive).
 
-> **Release images start with `0.17.0`.** From `0.17.0` on, each GitHub Release publishes the coordinator `ghcr.io/onecraft-ai/grom` and the Codex provider `ghcr.io/onecraft-ai/grom-codex` to GHCR and lists their pinned `sha256` digests in its notes. The current release, `0.16.0`, predates that workflow and has no GHCR images. Until `0.17.0` is published, and for any unreleased checkout, follow [Building from Source (or Pre-Release Checkout)](#building-from-source-or-pre-release-checkout) in place of steps 1 and 2.
+> **Release images start with `0.17.0`.** `0.17.0` is the first release published to GHCR: the coordinator `ghcr.io/onecraft-ai/grom:0.17.0` and the Codex provider `ghcr.io/onecraft-ai/grom-codex:0.17.0`. Each GitHub Release from `0.17.0` on lists the pinned `sha256` digests of both images in its notes; `0.16.0` predates that workflow and has no GHCR images. For an unreleased checkout, or a version whose GitHub Release is not published yet, follow [Building from Source (or Pre-Release Checkout)](#building-from-source-or-pre-release-checkout) in place of steps 1 and 2.
 
 ### 1. Scaffold an Instance Directory
 
@@ -261,7 +308,7 @@ The optional Claude provider image is the one image you build yourself: it insta
 ```bash
 GROM_CLAUDE_CONTEXT=https://github.com/onecraft-ai/grom.git#<40-char-sha> \
   docker compose -f compose.claude.yaml --profile claude build claude-image
-docker image inspect --format '{{.Id}}' grom-claude:0.16.0
+docker image inspect --format '{{.Id}}' grom-claude:0.17.0
 ```
 
 ### 3. Configure & Start the Stack
@@ -289,7 +336,7 @@ See [`docs/self-hosting.md`](docs/self-hosting.md) for GitHub App permissions, w
 
 ### Building from Source (or Pre-Release Checkout)
 
-Use this path until `0.17.0` is published, and for forks, air-gapped hosts, or any unreleased commit. It needs only Docker and Git (the Dockerfiles are multi-stage, so no Node.js on the host) and replaces steps 1 and 2:
+Use this path for forks, air-gapped hosts, any unreleased commit, or a version whose GitHub Release is not published yet. It needs only Docker and Git (the Dockerfiles are multi-stage, so no Node.js on the host) and replaces steps 1 and 2:
 
 ```bash
 git clone https://github.com/onecraft-ai/grom.git
@@ -374,7 +421,7 @@ Control GROM directly from GitHub issue and PR comments (alongside automatic Git
 | [`docs/product/request-lifecycle.md`](docs/product/request-lifecycle.md) | End-to-end webhook, queue, execution, and publication lifecycle |
 | [`docs/local-stand.md`](docs/local-stand.md) | Maintainer evaluation stand and how it differs from `grom review-local` |
 | [`ROADMAP.md`](ROADMAP.md) | Directional priorities and constitutional non-goals |
-| [`CHANGELOG.md`](CHANGELOG.md) | Release notes for `0.16.0` |
+| [`CHANGELOG.md`](CHANGELOG.md) | Release notes for `0.17.0` |
 
 ## Contributing & Governance
 

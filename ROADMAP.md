@@ -8,7 +8,7 @@ Contributions toward any of these directions are welcome. Start with [`CONTRIBUT
 
 ### 1. Open, Permissively Licensed Provider Adapters
 
-GROM runs inference behind one provider-neutral `EngineAdapter` boundary, and today that boundary has two implementations: Codex and Claude. The Codex provider image is published as a prebuilt multi-arch image. The Claude provider image is not, because it installs a proprietary SDK, so operators who want Claude build that image themselves (see [`NOTICE`](NOTICE)).
+GROM runs inference behind one provider-neutral `EngineAdapter` boundary, and today that boundary has two implementations: Codex and Claude. From `0.17.0` on, the Codex provider image is published as a prebuilt multi-arch image. The Claude provider image is not, because it installs a proprietary SDK, so operators who want Claude build that image themselves (see [`NOTICE`](NOTICE)).
 
 The direction is more adapters whose runtime dependencies carry permissive licenses, so that every provider GROM supports can ship as a prebuilt multi-arch GHCR image:
 
