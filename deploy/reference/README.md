@@ -7,13 +7,13 @@ This directory provides a reference Docker Compose deployment for self-hosting G
 Use a dedicated host root (for example `/srv/grom`):
 
 - `config/`, `secrets/`, and `state/` directories: mode `0700`
-- `.env`, `config/repositories.json`, GitHub App private key (`.pem`), and webhook secret: mode `0600`
+- `.env`, `config/repositories.json`, GitHub App private key (`.pem`), and webhook secret: mode `0600`. `.env` holds the provider API keys; never commit it.
 - `GROM_HOST_STATE_PATH` must match inside and outside the coordinator container (for example `/srv/grom/state:/srv/grom/state`) because sibling analysis and provider containers mount snapshot and auth directories using the host path.
 
 ## Setup & Verification
 
-1. Copy this directory to `/srv/grom`, create `config`, `secrets`, `state/codex-home`, `state/claude-home`, `state/backups`, and `state/logs`.
-2. Copy `.env.example` to `.env`, set `GROM_UID=$(id -u)`, `GROM_GID=$(id -g)`, `DOCKER_GID` (group ID of `/var/run/docker.sock`), `GROM_GITHUB_APP_ID`, pinned `GROM_IMAGE`, `GROM_CODEX_IMAGE`, and — since `grom.example.yaml` enables Claude in `gateway` mode — `GROM_CLAUDE_IMAGE` plus `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` (or switch Claude to `credential: subscription` with `GROM_CLAUDE_HOME`, or disable an unused provider in `config/grom.yaml`).
+1. Copy this directory to `/srv/grom`, create `config`, `secrets`, `state/backups`, and `state/logs` (plus `state/codex-home` / `state/claude-home` only for providers using `credential: subscription`).
+2. Copy `.env.example` to `.env`, set `GROM_UID=$(id -u)`, `GROM_GID=$(id -g)`, `DOCKER_GID` (group ID of `/var/run/docker.sock`), `GROM_GITHUB_APP_ID`, pinned `GROM_IMAGE`, `GROM_CODEX_IMAGE`, and `GROM_CLAUDE_IMAGE`. `grom.example.yaml` enables both providers with `credential: api_key`, so also set `OPENAI_API_KEY` and `ANTHROPIC_API_KEY`. To use a subscription home instead, switch that provider to `credential: subscription` and set `GROM_CODEX_HOME` / `GROM_CLAUDE_HOME`; for an Anthropic-compatible gateway, switch Claude to `credential: gateway` and set `ANTHROPIC_BASE_URL` plus `ANTHROPIC_AUTH_TOKEN`. Disable an unused provider in `config/grom.yaml`.
 3. Copy `grom.example.yaml` to `config/grom.yaml` and `repositories.example.json` to `config/repositories.json` (replace the `REPLACE` placeholders with your real numeric `installationId` and `repositoryId`); place the GitHub App private key and webhook secret at the paths declared in `.env`.
 4. Validate and start:
 
@@ -23,6 +23,8 @@ docker compose up -d
 curl --fail http://127.0.0.1:8787/healthz
 docker compose run --rm --no-deps coordinator doctor
 ```
+
+For `credential: api_key`, `doctor` checks inside each enabled provider image that the provider CLI loaded the key and reports `verification: "local_configuration"` with `authenticated: null`. It never calls the provider API, so it does not prove that a key is valid, has credit, or can access the configured models.
 
 ## Day-2 Operations
 

@@ -4,31 +4,32 @@ import { GROM_VERSION } from "./version.js";
 
 const instanceConfig = `version: 1
 
-# Provider configuration (defaults to fixed Codex if omitted):
-# engine:
-#   routing:
-#     mode: fixed # fixed | weighted
-#     provider: codex # codex | claude
-#     weights: { codex: 100, claude: 0 }
-#   fallback:
-#     enabled: false
-#     provider: claude
-#   providers:
-#     codex:
-#       enabled: true
-#       models:
-#         triage: gpt-6.2-sol
-#         specification: gpt-6.2-sol
-#         review: gpt-6.2-sol
-#       effort: { triage: high, specification: high, review: high }
-#     claude:
-#       enabled: false
-#       credential: gateway # subscription | gateway
-#       models:
-#         triage: claude-opus-5-5
-#         specification: claude-opus-5-5
-#         review: claude-opus-5-5
-#       effort: { triage: high, specification: high, review: high }
+engine:
+  # Optional routing and fallback (defaults shown):
+  # routing:
+  #   mode: fixed # fixed | weighted
+  #   provider: codex # codex | claude
+  #   weights: { codex: 100, claude: 0 }
+  # fallback:
+  #   enabled: false
+  #   provider: claude
+  providers:
+    codex:
+      enabled: true
+      credential: api_key # api_key | subscription
+      # models:
+      #   triage: gpt-6.2-sol
+      #   specification: gpt-6.2-sol
+      #   review: gpt-6.2-sol
+      # effort: { triage: high, specification: high, review: high }
+    claude:
+      enabled: false
+      credential: api_key # api_key | subscription | gateway
+      # models:
+      #   triage: claude-opus-5-5
+      #   specification: claude-opus-5-5
+      #   review: claude-opus-5-5
+      # effort: { triage: high, specification: high, review: high }
 
 output:
   language: en
@@ -80,7 +81,12 @@ triage:
 `;
 
 function environmentExample(hostStatePath: string): string {
-  return `GROM_HOST_STATE_PATH=${hostStatePath}
+  return `# Provider API keys for credential: api_key. Never commit them; keep this file mode 0600.
+# OpenAI API key used by the Codex provider (engine.providers.codex.credential: api_key)
+OPENAI_API_KEY=
+# Anthropic API key used by the Claude provider once engine.providers.claude.enabled is true
+# ANTHROPIC_API_KEY=
+GROM_HOST_STATE_PATH=${hostStatePath}
 GROM_DATABASE_PATH=${hostStatePath}/grom.sqlite
 GROM_CONFIG_PATH=/etc/grom/grom.yaml
 GROM_LISTEN_ADDRESS=0.0.0.0:8787
@@ -90,9 +96,10 @@ GROM_GITHUB_WEBHOOK_SECRET_PATH=/run/secrets/github-webhook-secret
 GROM_GITHUB_REPOSITORIES_PATH=/etc/grom/repositories.json
 # Set image digests (sha256:...) built from docker/codex.Dockerfile and/or docker/claude.Dockerfile
 GROM_CODEX_IMAGE=
-GROM_CODEX_HOME=${hostStatePath}/codex-home
 # Optional: required only when engine.providers.claude.enabled is true
 # GROM_CLAUDE_IMAGE=
+# Needed only for credential: subscription (a pre-authenticated provider home)
+# GROM_CODEX_HOME=${hostStatePath}/codex-home
 # GROM_CLAUDE_HOME=${hostStatePath}/claude-home
 GROM_INSTANCE_ID=default
 # debug | info | warn | error

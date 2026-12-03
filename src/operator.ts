@@ -1,8 +1,10 @@
 import { createPrivateKey } from "node:crypto";
 import { readFileSync, rmSync, statSync } from "node:fs";
-import { analysisImagePresence } from "./analysis-container.js";
+import { analysisImagePresence, type openAnalysisContainerSession } from "./analysis-container.js";
 import { EngineExecutionError } from "./engines/contract.js";
+import { observeCodexApiKeyAuth } from "./engines/codex-agentic-review.js";
 import { CodexQuotaObserver } from "./engines/codex-quota-observer.js";
+import type { AnalysisContainerRunner } from "./engines/codex-subscription-engine.js";
 import { observeClaudeSubscriptionAuth } from "./engines/claude-subscription-engine.js";
 import { GitHubInstallationTokenProvider, observeGitHubAppIdentity } from "./github-app.js";
 import { InstallationGitHubRestApi } from "./github-publication.js";
@@ -11,6 +13,7 @@ import {
   claudeProvisioningFailure,
   codexProvisioningFailure,
   loadServeConfiguration,
+  subscriptionHomePath,
 } from "./serve.js";
 import {
   assertHostVisiblePath,
@@ -40,7 +43,11 @@ export function validateConfiguration(environment: NodeJS.ProcessEnv = process.e
   const configuration = loadServeConfiguration(environment);
   const resolved = resolveGromConfig(loadInstanceConfig(environment), undefined);
   if (resolved.config.engine.providers.codex.enabled) {
-    const failure = codexProvisioningFailure(configuration);
+    const failure = codexProvisioningFailure(
+      configuration,
+      resolved.config.engine.providers.codex.credential,
+      environment,
+    );
     if (failure !== undefined) throw new Error(failure);
   }
   if (resolved.config.engine.providers.claude.enabled) {
@@ -74,15 +81,44 @@ export function explainConfiguration(environment: NodeJS.ProcessEnv = process.en
   };
 }
 
-export async function runDoctor(environment: NodeJS.ProcessEnv = process.env): Promise<unknown> {
+// The API-key probes only show that the provider CLI inside the image loaded the key from the
+// environment. Neither calls the provider API, so the report states a local configuration check
+// and leaves `authenticated` unknown instead of claiming a verified key.
+const locallyConfiguredCredential = {
+  authenticated: null,
+  credentialConfigured: true,
+  verification: "local_configuration",
+} as const;
+
+export interface DoctorDependencies {
+  readonly imagePresence?: typeof analysisImagePresence;
+  readonly openSession?: typeof openAnalysisContainerSession;
+  readonly claudeRunner?: AnalysisContainerRunner;
+}
+
+export async function runDoctor(
+  environment: NodeJS.ProcessEnv = process.env,
+  dependencies: DoctorDependencies = {},
+): Promise<unknown> {
+  const imagePresence = dependencies.imagePresence ?? analysisImagePresence;
   const configuration = loadServeConfiguration(environment);
+  const instanceConfig = loadInstanceConfig(environment);
+  const resolvedInstance = resolveGromConfig(instanceConfig, undefined).config;
   const hostStatePath = resolveHostStatePath(environment);
   assertHostVisiblePath(configuration.databasePath, hostStatePath, "GROM database");
-  if (configuration.codexHomePath !== undefined) {
-    assertHostVisiblePath(configuration.codexHomePath, hostStatePath, "Codex home");
+  const codexSubscriptionHome = subscriptionHomePath(
+    resolvedInstance.engine.providers.codex,
+    configuration.codexHomePath,
+  );
+  if (codexSubscriptionHome !== undefined) {
+    assertHostVisiblePath(codexSubscriptionHome, hostStatePath, "Codex home");
   }
-  if (configuration.claudeHomePath !== undefined) {
-    assertHostVisiblePath(configuration.claudeHomePath, hostStatePath, "Claude home");
+  const claudeSubscriptionHome = subscriptionHomePath(
+    resolvedInstance.engine.providers.claude,
+    configuration.claudeHomePath,
+  );
+  if (claudeSubscriptionHome !== undefined) {
+    assertHostVisiblePath(claudeSubscriptionHome, hostStatePath, "Claude home");
   }
   const repositories = configuration.githubRepositories ?? [];
   const privateKeyPem = protectedFile(
@@ -114,8 +150,6 @@ export async function runDoctor(environment: NodeJS.ProcessEnv = process.env): P
       throw new Error(`GitHub App permission ${permission}:${level} is required`);
   }
   const api = new InstallationGitHubRestApi(provider);
-  const instanceConfig = loadInstanceConfig(environment);
-  const resolvedInstance = resolveGromConfig(instanceConfig, undefined).config;
   const repositoryResults: Array<{
     owner: string;
     name: string;
@@ -166,13 +200,19 @@ export async function runDoctor(environment: NodeJS.ProcessEnv = process.env): P
     | {
         readonly enabled: true;
         readonly authenticated: boolean | null;
+        readonly credentialConfigured?: true;
+        readonly verification?: "local_configuration";
         readonly quotaVisibility: string;
         readonly quota: unknown;
       } = { enabled: false };
   // Container forbiddenCredentialValues must contain only GitHub/controller secrets: provider
-  // tokens (ANTHROPIC_AUTH_TOKEN, CLAUDE_CODE_OAUTH_TOKEN) pass through to Claude containers.
+  // tokens and API keys pass through to the provider control-plane containers.
   const operatorForbiddenCredentials = [privateKeyPem];
-  let claudeAuth: { readonly authenticated: boolean; readonly reasonCode?: string } | null = null;
+  let claudeAuth:
+    | { readonly authenticated: true }
+    | typeof locallyConfiguredCredential
+    | { readonly authenticated: false; readonly reasonCode: string }
+    | null = null;
   try {
     if (resolvedInstance.engine.providers.claude.enabled) {
       try {
@@ -182,12 +222,13 @@ export async function runDoctor(environment: NodeJS.ProcessEnv = process.env): P
           environment,
         );
         if (failure !== undefined) throw new Error(failure);
-        if (analysisImagePresence(configuration.claudeImage as string) === "absent") {
+        if (imagePresence(configuration.claudeImage as string) === "absent") {
           throw new AbsentEngineImageError();
         }
-        claudeAuth = await observeClaudeSubscriptionAuth({
+        const claudeCredential = resolvedInstance.engine.providers.claude.credential;
+        const observed = await observeClaudeSubscriptionAuth({
           image: configuration.claudeImage as string,
-          credential: resolvedInstance.engine.providers.claude.credential,
+          credential: claudeCredential,
           ...(configuration.claudeHomePath === undefined
             ? {}
             : { claudeHomePath: configuration.claudeHomePath }),
@@ -196,7 +237,9 @@ export async function runDoctor(environment: NodeJS.ProcessEnv = process.env): P
             : { gatewayCaPath: configuration.claudeGatewayCaPath }),
           snapshotPath: quotaSnapshot,
           forbiddenCredentialValues: operatorForbiddenCredentials,
+          ...(dependencies.claudeRunner === undefined ? {} : { runner: dependencies.claudeRunner }),
         });
+        claudeAuth = claudeCredential === "api_key" ? locallyConfiguredCredential : observed;
       } catch (error) {
         // Diagnostics must survive the very failure they exist to report.
         claudeAuth = {
@@ -208,12 +251,61 @@ export async function runDoctor(environment: NodeJS.ProcessEnv = process.env): P
         };
       }
     }
-    if (resolvedInstance.engine.providers.codex.enabled) {
+    if (
+      resolvedInstance.engine.providers.codex.enabled &&
+      resolvedInstance.engine.providers.codex.credential === "api_key"
+    ) {
+      // An API key exposes no readable quota, so the credential is probed without a quota read.
+      let codexApiKeyFailure: {
+        readonly visibility: "unreadable";
+        readonly reasonCode: string;
+      } | null = null;
+      try {
+        const failure = codexProvisioningFailure(configuration, "api_key", environment);
+        if (failure !== undefined) throw new Error(failure);
+        if (imagePresence(configuration.codexImage as string) === "absent") {
+          throw new AbsentEngineImageError();
+        }
+        await observeCodexApiKeyAuth({
+          image: configuration.codexImage as string,
+          snapshotPath: quotaSnapshot,
+          forbiddenCredentialValues: operatorForbiddenCredentials,
+          ...(dependencies.openSession === undefined
+            ? {}
+            : { openSession: dependencies.openSession }),
+        });
+      } catch (error) {
+        codexApiKeyFailure = {
+          visibility: "unreadable",
+          reasonCode:
+            error instanceof AbsentEngineImageError
+              ? "codex_image_missing"
+              : error instanceof EngineExecutionError
+                ? error.code
+                : "codex_auth_unavailable",
+        };
+      }
+      quota = codexApiKeyFailure;
+      codexStatus =
+        codexApiKeyFailure === null
+          ? {
+              enabled: true,
+              ...locallyConfiguredCredential,
+              quotaVisibility: "unreadable",
+              quota: null,
+            }
+          : {
+              enabled: true,
+              authenticated: false,
+              quotaVisibility: "unreadable",
+              quota: codexApiKeyFailure,
+            };
+    } else if (resolvedInstance.engine.providers.codex.enabled) {
       let codexAuthenticated: boolean | null = null;
       try {
         const failure = codexProvisioningFailure(configuration);
         if (failure !== undefined) throw new Error(failure);
-        if (analysisImagePresence(configuration.codexImage as string) === "absent") {
+        if (imagePresence(configuration.codexImage as string) === "absent") {
           throw new AbsentEngineImageError();
         }
         quota = await new CodexQuotaObserver({
@@ -253,7 +345,7 @@ export async function runDoctor(environment: NodeJS.ProcessEnv = process.env): P
       codex: codexStatus,
       claude: claudeAuth === null ? { enabled: false } : { enabled: true, ...claudeAuth },
     },
-    quotaVisibility: quota?.visibility ?? "not_applicable",
+    quotaVisibility: codexStatus.enabled ? codexStatus.quotaVisibility : "not_applicable",
     quota,
     publicationMode: resolvedInstance.review.publicationMode,
   };

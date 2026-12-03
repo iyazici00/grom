@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
+import { generateKeyPairSync } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import Database from "better-sqlite3";
-import { backupDatabase, restoreDatabase, validateConfiguration } from "./operator.js";
+import type { AnalysisContainerSession } from "./analysis-container.js";
+import { backupDatabase, restoreDatabase, runDoctor, validateConfiguration } from "./operator.js";
 import { runFixtureReviewFlow } from "./review-delivery.test-helper.js";
 import {
   backupDatabasePath,
@@ -181,4 +183,327 @@ test("validateConfiguration accepts Claude-only setups without Codex variables a
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+function apiKeyInstanceEnvironment(directory: string): NodeJS.ProcessEnv {
+  const configPath = join(directory, "grom.yaml");
+  writeFileSync(
+    configPath,
+    [
+      "version: 1",
+      "engine:",
+      "  routing:",
+      "    mode: weighted",
+      "  providers:",
+      "    codex:",
+      "      enabled: true",
+      "      credential: api_key",
+      "    claude:",
+      "      enabled: true",
+      "      credential: api_key",
+    ].join("\n"),
+  );
+  return {
+    GROM_HOST_STATE_PATH: directory,
+    GROM_DATABASE_PATH: join(directory, "grom.sqlite"),
+    GROM_CONFIG_PATH: configPath,
+    GROM_LISTEN_ADDRESS: "127.0.0.1:8787",
+    GROM_GITHUB_APP_ID: "4000001",
+    GROM_GITHUB_APP_PRIVATE_KEY_PATH: join(directory, "github-key.pem"),
+    GROM_GITHUB_WEBHOOK_SECRET_PATH: join(directory, "github-webhook"),
+    GROM_GITHUB_INSTALLATION_ID: "100000001",
+    GROM_GITHUB_REPOSITORY_ID: "200000001",
+    GROM_CODEX_IMAGE: `sha256:${"a".repeat(64)}`,
+    GROM_CLAUDE_IMAGE: `sha256:${"b".repeat(64)}`,
+  };
+}
+
+test("validateConfiguration accepts API-key providers without credential homes", () => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-operator-api-key-"));
+  try {
+    const environment = apiKeyInstanceEnvironment(directory);
+    const result = validateConfiguration({
+      ...environment,
+      OPENAI_API_KEY: "sk-fake-openai-key-for-tests",
+      ANTHROPIC_API_KEY: "sk-ant-fake-key-for-tests",
+    }) as { valid: boolean };
+    assert.equal(result.valid, true);
+    assert.throws(
+      () => validateConfiguration({ ...environment, ANTHROPIC_API_KEY: "sk-ant-fake" }),
+      /^Error: Codex api_key credential requires OPENAI_API_KEY$/u,
+    );
+    assert.throws(
+      () =>
+        validateConfiguration({
+          ...environment,
+          OPENAI_API_KEY: "sk-fake",
+          ANTHROPIC_API_KEY: " ",
+        }),
+      /^Error: Claude api_key credential requires ANTHROPIC_API_KEY$/u,
+    );
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+// Doctor needs a readable App key, an existing database, and GitHub answers; nothing else here
+// leaves the test process.
+function prepareDoctor(t: TestContext, directory: string): void {
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  writeFileSync(
+    join(directory, "github-key.pem"),
+    privateKey.export({ type: "pkcs8", format: "pem" }),
+    { mode: 0o600 },
+  );
+  new Database(join(directory, "grom.sqlite")).close();
+  const originalFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+  globalThis.fetch = async (input) =>
+    String(input) === "https://api.github.com/app"
+      ? new Response(JSON.stringify({ id: 4000001, slug: "grom-app" }), { status: 200 })
+      : new Response(
+          JSON.stringify({
+            token: "installation-token",
+            expires_at: new Date(Date.now() + 60 * 60_000).toISOString(),
+            permissions: {
+              issues: "write",
+              pull_requests: "write",
+              checks: "write",
+              contents: "write",
+              metadata: "read",
+            },
+          }),
+          { status: 201 },
+        );
+}
+
+type DoctorReport = {
+  readonly ready: boolean;
+  readonly providers: Record<string, unknown>;
+  readonly quotaVisibility: string;
+  readonly quota: unknown;
+};
+
+// An app-server whose bootstrap loaded the key: it answers account/read with an API-key account
+// without any call to the provider API.
+function apiKeyAccountSession(): AnalysisContainerSession {
+  const queued: string[] = [];
+  const waiters: ((result: IteratorResult<string>) => void)[] = [];
+  let ended = false;
+  const push = (value: unknown): void => {
+    const line = JSON.stringify(value);
+    const waiter = waiters.shift();
+    if (waiter === undefined) queued.push(line);
+    else waiter({ done: false, value: line });
+  };
+  return {
+    lines: {
+      [Symbol.asyncIterator]: () => ({
+        next: async () => {
+          const line = queued.shift();
+          if (line !== undefined) return { done: false, value: line };
+          if (ended) return { done: true, value: undefined };
+          return await new Promise((resolve) => waiters.push(resolve));
+        },
+      }),
+    },
+    completion: Promise.resolve({
+      containerName: "grom-analysis-fixture",
+      outcome: "completed",
+      exitCode: 0,
+      stdout: "",
+      stderr: "",
+    }),
+    send(line) {
+      const message = JSON.parse(line) as { id?: number };
+      if (message.id === 1) push({ id: 1, result: { userAgent: "codex" } });
+      if (message.id === 2) push({ id: 2, result: { account: { type: "apiKey" } } });
+    },
+    stop() {
+      ended = true;
+      for (const waiter of waiters.splice(0)) waiter({ done: true, value: undefined });
+    },
+  };
+}
+
+// Doctor reports an unusable provider instead of failing; an API-key Codex reads as unreadable
+// quota, never as a provider without quota semantics.
+test("doctor reports a Codex API key without OPENAI_API_KEY as unauthenticated", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-operator-doctor-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const environment = apiKeyInstanceEnvironment(directory);
+  prepareDoctor(t, directory);
+
+  const report = (await runDoctor(environment)) as DoctorReport;
+  const failure = { visibility: "unreadable", reasonCode: "codex_auth_unavailable" };
+  assert.deepEqual(report.providers.codex, {
+    enabled: true,
+    authenticated: false,
+    quotaVisibility: "unreadable",
+    quota: failure,
+  });
+  assert.deepEqual(report.providers.claude, {
+    enabled: true,
+    authenticated: false,
+    reasonCode: "claude_auth_unavailable",
+  });
+  assert.equal(report.quotaVisibility, "unreadable");
+  assert.deepEqual(report.quota, failure);
+});
+
+// Both API-key probes stop at the provider CLI inside the image: they show the key was loaded,
+// not that the provider accepts it. The report must not turn that into `authenticated: true`.
+test("doctor reports a loaded API key as a local configuration check, not as authentication", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-operator-doctor-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  prepareDoctor(t, directory);
+  const environment = {
+    ...apiKeyInstanceEnvironment(directory),
+    OPENAI_API_KEY: "sk-fake-openai-key-for-tests",
+    ANTHROPIC_API_KEY: "sk-ant-fake-key-for-tests",
+  };
+  const inspected: string[] = [];
+  const codexControlPlanes: unknown[] = [];
+  const claudeCommands: (readonly string[])[] = [];
+
+  const report = (await runDoctor(environment, {
+    imagePresence: (image) => {
+      inspected.push(image);
+      return "present";
+    },
+    openSession: (request) => {
+      codexControlPlanes.push(request.providerControlPlane);
+      return apiKeyAccountSession();
+    },
+    claudeRunner: {
+      run: async (request) => {
+        claudeCommands.push(request.command);
+        return {
+          containerName: "grom-analysis-fixture",
+          outcome: "completed",
+          exitCode: 0,
+          stdout: JSON.stringify({ authenticated: true }),
+          stderr: "",
+        };
+      },
+    },
+  })) as DoctorReport;
+
+  assert.equal(report.ready, true);
+  assert.deepEqual(report.providers.codex, {
+    enabled: true,
+    authenticated: null,
+    credentialConfigured: true,
+    verification: "local_configuration",
+    quotaVisibility: "unreadable",
+    quota: null,
+  });
+  assert.deepEqual(report.providers.claude, {
+    enabled: true,
+    authenticated: null,
+    credentialConfigured: true,
+    verification: "local_configuration",
+  });
+  assert.equal(report.quotaVisibility, "unreadable");
+  assert.equal(report.quota, null);
+  assert.deepEqual(inspected, [`sha256:${"b".repeat(64)}`, `sha256:${"a".repeat(64)}`]);
+  assert.deepEqual(codexControlPlanes, [{ kind: "codex_api_key" }]);
+  assert.deepEqual(claudeCommands, [
+    ["node", "/opt/grom/dist/engines/claude-auth-runner.js", "api_key"],
+  ]);
+
+  // A probe that fails keeps the explicit negative answer.
+  const rejected = (await runDoctor(environment, {
+    imagePresence: () => "present",
+    openSession: () => {
+      const session = apiKeyAccountSession();
+      return {
+        ...session,
+        send: () => session.stop(),
+        stop: () => session.stop(),
+      };
+    },
+    claudeRunner: {
+      run: async () => ({
+        containerName: "grom-analysis-fixture",
+        outcome: "completed",
+        exitCode: 1,
+        stdout: JSON.stringify({ authenticated: false }),
+        stderr: "",
+      }),
+    },
+  })) as DoctorReport;
+  const failure = { visibility: "unreadable", reasonCode: "provider_unavailable" };
+  assert.deepEqual(rejected.providers.codex, {
+    enabled: true,
+    authenticated: false,
+    quotaVisibility: "unreadable",
+    quota: failure,
+  });
+  assert.deepEqual(rejected.providers.claude, {
+    enabled: true,
+    authenticated: false,
+    reasonCode: "claude_auth_unavailable",
+  });
+});
+
+// A credential home is read only by an enabled subscription provider. A path left in the
+// environment after switching to an API key, or for a disabled provider, must not fail doctor.
+test("doctor ignores credential homes of providers that do not use a subscription", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-operator-doctor-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  prepareDoctor(t, directory);
+  const staleHomes = {
+    GROM_CODEX_HOME: join(tmpdir(), "grom-missing-codex-home", "codex-home"),
+    GROM_CLAUDE_HOME: join(tmpdir(), "grom-missing-claude-home", "claude-home"),
+  };
+  const apiKeyEnvironment = { ...apiKeyInstanceEnvironment(directory), ...staleHomes };
+
+  const apiKeyReport = (await runDoctor(apiKeyEnvironment)) as DoctorReport;
+  assert.equal(apiKeyReport.ready, true);
+
+  const disabledConfigPath = join(directory, "disabled.yaml");
+  writeFileSync(
+    disabledConfigPath,
+    [
+      "version: 1",
+      "engine:",
+      "  routing:",
+      "    mode: fixed",
+      "    provider: codex",
+      "  providers:",
+      "    codex:",
+      "      enabled: true",
+      "      credential: api_key",
+      "    claude:",
+      "      enabled: false",
+      "      credential: subscription",
+    ].join("\n"),
+  );
+  const disabledReport = (await runDoctor({
+    ...apiKeyEnvironment,
+    GROM_CONFIG_PATH: disabledConfigPath,
+  })) as DoctorReport;
+  assert.equal(disabledReport.ready, true);
+  assert.deepEqual(disabledReport.providers.claude, { enabled: false });
+
+  // The same stale path still fails as soon as the provider actually mounts it.
+  const subscriptionConfigPath = join(directory, "subscription.yaml");
+  writeFileSync(
+    subscriptionConfigPath,
+    [
+      "version: 1",
+      "engine:",
+      "  providers:",
+      "    codex:",
+      "      enabled: true",
+      "      credential: subscription",
+    ].join("\n"),
+  );
+  await assert.rejects(
+    runDoctor({ ...apiKeyEnvironment, GROM_CONFIG_PATH: subscriptionConfigPath }),
+    /^Error: Codex home must be inside GROM_HOST_STATE_PATH$/u,
+  );
 });

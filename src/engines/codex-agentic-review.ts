@@ -1,5 +1,6 @@
 import { rmSync } from "node:fs";
 import {
+  type AnalysisContainerResult,
   type AnalysisContainerSessionRequest,
   openAnalysisContainerSession,
 } from "../analysis-container.js";
@@ -9,6 +10,7 @@ import type {
 } from "../repository-tool-broker.js";
 import { repositoryDynamicTools } from "../repository-tool-broker.js";
 import { createAnalysisSnapshotDirectory } from "../runtime-paths.js";
+import { GROM_VERSION } from "../version.js";
 import {
   type AgenticReviewResult,
   type AgenticTurnDriver,
@@ -33,13 +35,20 @@ import type { EngineRequest } from "./contract.js";
 
 export type CodexAgenticReviewResult = AgenticReviewResult;
 
+export type CodexCredentialMode = "subscription" | "api_key";
+
 interface CodexAgenticReviewOptions {
   readonly providerImage: string;
   readonly computeImage?: string;
-  readonly codexHomePath: string;
+  readonly codexHomePath?: string;
+  readonly credential?: CodexCredentialMode;
   readonly model: string;
   readonly effort: "medium" | "high" | "xhigh";
+  // Controller secrets only: provider keys enter the control plane through the environment
+  // allowlist, and the container layer refuses an allowed variable whose value is forbidden.
   readonly forbiddenCredentialValues: readonly string[];
+  // Every secret the coordinator knows, guarding the offline compute containers and tool input.
+  readonly computeForbiddenCredentialValues?: readonly string[];
   readonly outputSchema: JsonValue;
   readonly turnDriver?: AgenticTurnDriver;
   readonly openSession?: typeof openAnalysisContainerSession;
@@ -54,14 +63,125 @@ export function sessionOutputLimit(maxOutputBytes: number): number {
   return Math.min(16 * 1024 * 1024, Math.max(4 * 1024 * 1024, maxOutputBytes * 4));
 }
 
+const apiKeyCodexHome = "/tmp/codex-home";
+
+export const codexApiKeyEnvironmentNames = Object.freeze([
+  "OPENAI_API_KEY",
+  "HTTPS_PROXY",
+  "HTTP_PROXY",
+  "https_proxy",
+  "http_proxy",
+  "NODE_USE_ENV_PROXY",
+] as const);
+
+// A failed bootstrap prelude writes this marker to stderr and exits with this code before
+// `exec codex app-server`. The exit code alone is not proof: an app-server that died after `exec`
+// may return the same code after inference started, so only both together prove zero usage.
+export const codexApiKeyBootstrapExitCode = 78;
+export const codexApiKeyBootstrapFailureMarker = "grom:codex-api-key-bootstrap-failed";
+
+// Pinning the file store keeps the login inside the tmpfs CODEX_HOME, which the provider
+// filesystem policy below denies to the model.
+const fileCredentialStore = 'cli_auth_credentials_store="file"';
+
+function codexAppServerCommand(
+  credential: CodexCredentialMode,
+  codexHome: string,
+): readonly string[] {
+  return [
+    "codex",
+    "app-server",
+    "--stdio",
+    "--strict-config",
+    "--config",
+    'model_reasoning_summary="none"',
+    "--config",
+    'approval_policy="never"',
+    // The model's only shell is the offline compute broker's repo_shell, never the provider's own.
+    ...(credential === "api_key"
+      ? ["--config", fileCredentialStore, "--config", "features.shell_tool=false"]
+      : []),
+    "--config",
+    'default_permissions="grom-provider-control-plane"',
+    "--config",
+    `permissions.grom-provider-control-plane.filesystem={":minimal"="read","${codexHome}"="deny"}`,
+    "--config",
+    "permissions.grom-provider-control-plane.network.enabled=false",
+    "--config",
+    "agents.enabled=false",
+  ];
+}
+
+function shellWord(value: string): string {
+  return /^[A-Za-z0-9_./=:-]+$/u.test(value) ? value : `'${value.replaceAll("'", `'\\''`)}'`;
+}
+
+// The key is read from the environment inside the container, never from argv or stdin, and is
+// removed from the shell environment before the app-server that runs the model starts.
+export function codexApiKeyBootstrapCommand(): readonly string[] {
+  const prelude = [
+    `mkdir -p ${apiKeyCodexHome}`,
+    `chmod 700 ${apiKeyCodexHome}`,
+    `export CODEX_HOME=${apiKeyCodexHome}`,
+    `printenv OPENAI_API_KEY | codex --config ${shellWord(fileCredentialStore)} login --with-api-key >/dev/null`,
+    "unset OPENAI_API_KEY",
+  ].join(" && ");
+  const appServer = codexAppServerCommand("api_key", apiKeyCodexHome).map(shellWord).join(" ");
+  return [
+    "sh",
+    "-c",
+    `{ ${prelude}; } || { printf '%s\\n' '${codexApiKeyBootstrapFailureMarker}' >&2; ` +
+      `exit ${String(codexApiKeyBootstrapExitCode)}; }; exec ${appServer}`,
+  ];
+}
+
+function containerDiagnostic(completion: AnalysisContainerResult): string {
+  return (
+    `container_outcome=${completion.outcome}; exit_code=${String(completion.exitCode)}; ` +
+    `stderr_bytes=${String(Buffer.byteLength(completion.stderr))}; ` +
+    `stderr_digest=${digestJson(completion.stderr)}`
+  );
+}
+
+type ControlPlaneSession = {
+  readonly command: readonly string[];
+  readonly allowedEnvironmentNames: readonly string[];
+  readonly providerControlPlane: NonNullable<
+    AnalysisContainerSessionRequest["providerControlPlane"]
+  >;
+};
+
+function controlPlaneSession(
+  options: Pick<CodexAgenticReviewOptions, "codexHomePath" | "credential">,
+): ControlPlaneSession {
+  if (options.credential === "api_key") {
+    return {
+      command: codexApiKeyBootstrapCommand(),
+      allowedEnvironmentNames: codexApiKeyEnvironmentNames,
+      providerControlPlane: { kind: "codex_api_key" },
+    };
+  }
+  const codexHomePath = options.codexHomePath;
+  if (codexHomePath === undefined) {
+    throw new Error("Codex subscription mode requires a credential directory");
+  }
+  return {
+    command: codexAppServerCommand("subscription", "/codex-home"),
+    allowedEnvironmentNames: [],
+    providerControlPlane: { kind: "codex", credentialDirectory: codexHomePath },
+  };
+}
+
 export class CodexTurnDriver implements AgenticTurnDriver {
   readonly cacheSemantics = "codex" as const;
   readonly #options: CodexAgenticReviewOptions;
+  readonly #session: ControlPlaneSession;
   readonly #openSession: typeof openAnalysisContainerSession;
   readonly #now: () => number;
 
   constructor(options: CodexAgenticReviewOptions) {
     this.#options = options;
+    this.#session = controlPlaneSession(options);
     this.#openSession = options.openSession ?? openAnalysisContainerSession;
     this.#now = options.now ?? Date.now;
   }
@@ -72,35 +192,15 @@ export class CodexTurnDriver implements AgenticTurnDriver {
       const sessionRequest: AnalysisContainerSessionRequest = {
         image: this.#options.providerImage,
         snapshotPath: providerSnapshot,
-        command: [
-          "codex",
-          "app-server",
-          "--stdio",
-          "--strict-config",
-          "--config",
-          'model_reasoning_summary="none"',
-          "--config",
-          'approval_policy="never"',
-          "--config",
-          'default_permissions="grom-provider-control-plane"',
-          "--config",
-          'permissions.grom-provider-control-plane.filesystem={":minimal"="read","/codex-home"="deny"}',
-          "--config",
-          "permissions.grom-provider-control-plane.network.enabled=false",
-          "--config",
-          "agents.enabled=false",
-        ],
+        command: this.#session.command,
         environmentSource: process.env,
-        allowedEnvironmentNames: [],
+        allowedEnvironmentNames: this.#session.allowedEnvironmentNames,
         forbiddenCredentialValues: this.#options.forbiddenCredentialValues,
         timeoutMs: input.budgets.deadlineAtMs - this.#now(),
         maxOutputBytes: sessionOutputLimit(input.budgets.maxOutputBytes),
         maxInputBytes: 16 * 1024 * 1024,
         signal: input.signal,
-        providerControlPlane: {
-          kind: "codex",
-          credentialDirectory: this.#options.codexHomePath,
-        },
+        providerControlPlane: this.#session.providerControlPlane,
       };
       const session = this.#openSession(sessionRequest);
       const transport = new CodexAppServerContainerTransport(session);
@@ -130,28 +230,50 @@ export class CodexTurnDriver implements AgenticTurnDriver {
       const completion = await session.completion;
       if (turnFailure !== undefined) {
         const reason = turnFailure instanceof Error ? turnFailure.message : "unknown turn failure";
+        const usage = turnFailure instanceof CodexAppServerProtocolError ? turnFailure.usage : null;
+        // A failed bootstrap ends before the app-server exists, which proves inference never
+        // started: the confirmed zero usage is what lets routing hand the run to another provider.
+        if (
+          this.#options.credential === "api_key" &&
+          completion.exitCode === codexApiKeyBootstrapExitCode &&
+          completion.stderr.includes(codexApiKeyBootstrapFailureMarker) &&
+          usage === null &&
+          !input.signal.aborted
+        ) {
+          throw new EngineExecutionError(
+            "Codex API key bootstrap failed",
+            "provider_unavailable",
+            null,
+            `${reason}; ${containerDiagnostic(completion)}`,
+            measuredAgenticUsage(
+              {
+                inputTokens: 0,
+                cachedInputTokens: 0,
+                cacheWriteInputTokens: 0,
+                outputTokens: 0,
+                reasoningTokens: 0,
+              },
+              0,
+              "codex",
+            ),
+          );
+        }
         if (turnFailure instanceof CodexAppServerProtocolError) {
           throw new EngineExecutionError(
             "Codex app-server turn failed",
             input.signal.aborted ? "cancelled" : turnFailure.failureCode,
             null,
-            `${reason}; container_outcome=${completion.outcome}; exit_code=${String(completion.exitCode)}; stderr_bytes=${String(Buffer.byteLength(completion.stderr))}; stderr_digest=${digestJson(completion.stderr)}`,
-            turnFailure.usage === null
-              ? null
-              : measuredAgenticUsage(turnFailure.usage, turnFailure.toolCalls, "codex"),
+            `${reason}; ${containerDiagnostic(completion)}`,
+            usage === null ? null : measuredAgenticUsage(usage, turnFailure.toolCalls, "codex"),
           );
         }
         throw new Error(
-          `Codex app-server turn failed: ${reason}; container_outcome=${completion.outcome}; ` +
-            `exit_code=${String(completion.exitCode)}; stderr_bytes=${String(Buffer.byteLength(completion.stderr))}; ` +
-            `stderr_digest=${digestJson(completion.stderr)}`,
+          `Codex app-server turn failed: ${reason}; ${containerDiagnostic(completion)}`,
         );
       }
       if (completion.outcome !== "completed") {
         throw new Error(
-          `Codex app-server container ended as ${completion.outcome}; ` +
-            `exit_code=${String(completion.exitCode)}; stderr_bytes=${String(Buffer.byteLength(completion.stderr))}; ` +
-            `stderr_digest=${digestJson(completion.stderr)}`,
+          `Codex app-server container ended as ${completion.outcome}; ${containerDiagnostic(completion)}`,
         );
       }
       if (turn === undefined) throw new Error("Codex app-server returned no turn");
@@ -160,6 +282,86 @@ export class CodexTurnDriver implements AgenticTurnDriver {
       rmSync(providerSnapshot, { recursive: true, force: true });
     }
   }
+}
+
+function jsonRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+export async function observeCodexApiKeyAuth(options: {
+  readonly image: string;
+  readonly snapshotPath: string;
+  readonly forbiddenCredentialValues: readonly string[];
+  readonly openSession?: typeof openAnalysisContainerSession;
+}): Promise<{ readonly authenticated: true }> {
+  const openSession = options.openSession ?? openAnalysisContainerSession;
+  const session = openSession({
+    image: options.image,
+    snapshotPath: options.snapshotPath,
+    ...controlPlaneSession({ credential: "api_key" }),
+    environmentSource: process.env,
+    forbiddenCredentialValues: options.forbiddenCredentialValues,
+    timeoutMs: 20_000,
+    maxOutputBytes: 1024 * 1024,
+    maxInputBytes: 64 * 1024,
+  });
+  const transport = new CodexAppServerContainerTransport(session);
+  let failure = "app-server stream ended before account/read";
+  let authenticated = false;
+  try {
+    transport.send({
+      id: 1,
+      method: "initialize",
+      params: {
+        clientInfo: { name: "grom", title: "GROM", version: GROM_VERSION },
+        capabilities: { experimentalApi: true },
+      },
+    });
+    for await (const raw of transport.messages) {
+      const message = jsonRecord(raw);
+      if (message?.id === 1) {
+        if (message.error !== undefined) {
+          failure = "app-server initialize failed";
+          break;
+        }
+        transport.send({ method: "initialized" });
+        transport.send({ id: 2, method: "account/read", params: { refreshToken: false } });
+        continue;
+      }
+      if (message?.id !== 2) continue;
+      const accountType = jsonRecord(jsonRecord(message.result)?.account)?.type;
+      if (message.error !== undefined) failure = "app-server account/read failed";
+      else if (accountType === "apiKey") authenticated = true;
+      else failure = "app-server account is not an API key account";
+      break;
+    }
+  } catch {
+    failure = "app-server transport failed";
+  } finally {
+    transport.stop();
+  }
+  let completion: AnalysisContainerResult;
+  try {
+    completion = await session.completion;
+  } catch {
+    throw new EngineExecutionError(
+      "Codex API key authentication probe failed",
+      "provider_unavailable",
+      null,
+      "analysis container session did not settle",
+    );
+  }
+  if (!authenticated || completion.outcome !== "completed") {
+    throw new EngineExecutionError(
+      "Codex API key authentication probe failed",
+      "provider_unavailable",
+      null,
+      `${authenticated ? "container did not complete" : failure}; ${containerDiagnostic(completion)}`,
+    );
+  }
+  return { authenticated: true };
 }
 
 export class CodexAgenticReviewRunner {
@@ -187,7 +389,8 @@ export class CodexAgenticReviewRunner {
       baseInstructions: turnOptions.baseInstructions ?? leadReviewInstructions,
       outputSchema: turnOptions.outputSchema ?? this.#options.outputSchema,
       computeImage: this.#options.computeImage ?? this.#options.providerImage,
-      forbiddenCredentialValues: this.#options.forbiddenCredentialValues,
+      forbiddenCredentialValues:
+        this.#options.computeForbiddenCredentialValues ?? this.#options.forbiddenCredentialValues,
       ...(this.#options.brokerFactory === undefined
         ? {}
         : { brokerFactory: this.#options.brokerFactory }),

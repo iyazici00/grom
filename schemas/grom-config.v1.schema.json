@@ -413,7 +413,8 @@
         },
         "effort": {
           "$ref": "#/$defs/engineWorkflowEffort"
-        }
+        },
+        "credential": { "enum": ["subscription", "api_key"] }
       }
     },
     "engineClaudeProviderConfig": {
@@ -423,7 +424,7 @@
         "enabled": { "type": "boolean" },
         "models": { "$ref": "#/$defs/engineWorkflowModels" },
         "effort": { "$ref": "#/$defs/engineWorkflowEffort" },
-        "credential": { "enum": ["subscription", "gateway"] }
+        "credential": { "enum": ["subscription", "gateway", "api_key"] }
       }
     },
 

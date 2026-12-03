@@ -118,12 +118,15 @@ node dist/cli.js init --directory ./grom-instance
 ```bash
 cd grom-instance
 cp .env.example .env
-# Set GROM_UID=$(id -u), GROM_GID=$(id -g), DOCKER_GID, GROM_IMAGE, GROM_GITHUB_APP_ID,
+# Set OPENAI_API_KEY (Codex) and/or ANTHROPIC_API_KEY (Claude),
+# GROM_UID=$(id -u), GROM_GID=$(id -g), DOCKER_GID, GROM_IMAGE, GROM_GITHUB_APP_ID,
 # pinned provider image digests (GROM_CODEX_IMAGE and/or GROM_CLAUDE_IMAGE),
 # place GitHub App private key & webhook secret in ./secrets/,
 # and replace REPLACE IDs in config/repositories.json.
 docker compose up -d
 ```
+
+The generated `config/grom.yaml` connects both providers with `credential: api_key` (Claude stays disabled until you set `enabled: true`). Keep `.env` at mode `0600` and never commit it. Subscription homes and an Anthropic-compatible gateway remain supported alternatives; see [`docs/providers.md`](docs/providers.md).
 
 See [`docs/self-hosting.md`](docs/self-hosting.md) for GitHub App permissions, webhook events, reverse-proxy setup (`Caddyfile.fragment`), and building provider images (`Dockerfile`, `docker/claude.Dockerfile`, `docker/codex.Dockerfile`).
 

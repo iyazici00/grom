@@ -2,7 +2,11 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import test from "node:test";
 import type { AnalysisContainerResult, AnalysisContainerSession } from "../analysis-container.js";
-import { ClaudeTurnDriver, claudeProviderAccess } from "./claude-agent-turn.js";
+import {
+  type ClaudeCredentialMode,
+  ClaudeTurnDriver,
+  claudeProviderAccess,
+} from "./claude-agent-turn.js";
 import { digestJson, EngineExecutionError, type JsonValue } from "./contract.js";
 
 class Lines implements AsyncIterable<string> {
@@ -57,7 +61,7 @@ const terminalLine = JSON.stringify({
 
 function driver(options: {
   readonly session: (request: unknown) => AnalysisContainerSession;
-  readonly credential?: "subscription" | "gateway";
+  readonly credential?: ClaudeCredentialMode;
 }): ClaudeTurnDriver {
   return new ClaudeTurnDriver({
     providerImage: `sha256:${"7".repeat(64)}`,
@@ -608,4 +612,61 @@ test("gateway mode mounts no account credentials and forwards only named variabl
     "CLAUDE_CODE_OAUTH_TOKEN",
     "_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL",
   ]);
+});
+
+// The driver fixture always names a Claude home: API-key mode must ignore it rather than mount it.
+test("API-key mode forwards only the API key and proxies to a mountless control plane", async () => {
+  const inbox = new Lines();
+  let request: Record<string, unknown> | undefined;
+  await driver({
+    credential: "api_key",
+    session: (sessionRequest: unknown) => {
+      request = sessionRequest as Record<string, unknown>;
+      return {
+        lines: inbox,
+        completion: Promise.resolve(completed),
+        send: () => inbox.push(terminalLine),
+        stop: () => inbox.end(),
+      };
+    },
+  }).runTurn(turnInput());
+
+  assert.deepEqual(request?.providerControlPlane, { kind: "claude_api_key" });
+  assert.deepEqual(request?.forbiddenCredentialValues, ["secret"]);
+  assert.deepEqual(request?.allowedEnvironmentNames, [
+    "ANTHROPIC_API_KEY",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "NODE_USE_ENV_PROXY",
+    "CLAUDE_CODE_STOP_HOOK_BLOCK_CAP",
+  ]);
+  const access = claudeProviderAccess("api_key", "/state/claude-home", "/state/gateway-ca.pem");
+  assert.equal(access.credentialMode, "claude_api_key");
+  assert.deepEqual(access.requiredEnvironmentNames, ["ANTHROPIC_API_KEY"]);
+  assert.deepEqual(access.controlPlane, { kind: "claude_api_key" });
+});
+
+test("only API-key mode passes the Anthropic API key into the control plane", () => {
+  const gatewayOnly = [
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL",
+  ];
+  const apiKey = claudeProviderAccess("api_key", undefined).passthroughNames;
+  assert.equal(
+    apiKey.some((name) => gatewayOnly.includes(name)),
+    false,
+  );
+  for (const access of [
+    claudeProviderAccess("gateway", undefined),
+    claudeProviderAccess("subscription", "/state/claude-home"),
+    claudeProviderAccess(undefined, "/state/claude-home"),
+  ]) {
+    assert.equal(access.passthroughNames.includes("ANTHROPIC_API_KEY"), false);
+    assert.equal(access.requiredEnvironmentNames.includes("ANTHROPIC_API_KEY"), false);
+  }
 });

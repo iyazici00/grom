@@ -6,6 +6,7 @@ import {
   createReviewPublicationPlan,
   type ReviewCheckConclusion,
   type ReviewPublicationEvent,
+  reviewAgentName,
 } from "./review-renderer.js";
 import {
   createTestReviewCase,
@@ -94,6 +95,19 @@ function plan(reviewCase: TestReviewCase) {
     presentation,
   });
 }
+
+test("the review signature names the credential channel instead of the raw mode", () => {
+  const table: readonly [string, string, string][] = [
+    ["codex-subscription", "openai_api_key", "codex (API key)"],
+    ["claude-subscription", "claude_api_key", "claude (API key)"],
+    ["codex-subscription", "chatgpt_subscription", "codex (subscription)"],
+    ["claude-subscription", "claude_subscription_oauth", "claude (subscription)"],
+    ["claude-subscription", "claude_gateway", "claude (gateway)"],
+  ];
+  for (const [adapter, credentialMode, expected] of table) {
+    assert.equal(reviewAgentName({ adapter, credential_mode: credentialMode }), expected);
+  }
+});
 
 test("every new publication is a shadow COMMENT", () => {
   const table: readonly [ReviewVerdict, ReviewPublicationEvent, ReviewCheckConclusion][] = [

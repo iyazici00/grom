@@ -48,6 +48,7 @@ interface ClaudeSubscriptionEngineOptions {
   readonly model: string;
   readonly effort: "medium" | "high" | "xhigh";
   readonly forbiddenCredentialValues: readonly string[];
+  readonly computeForbiddenCredentialValues?: readonly string[];
   readonly runner?: AnalysisContainerRunner;
   readonly turnDriver?: AgenticTurnDriver;
   readonly brokerFactory?: (options: RepositoryToolBrokerOptions) => RepositoryToolBroker;
@@ -73,7 +74,11 @@ export async function observeClaudeSubscriptionAuth(options: {
   const result = await runner.run({
     image: options.image,
     snapshotPath: options.snapshotPath,
-    command: ["node", "/opt/grom/dist/engines/claude-auth-runner.js"],
+    command: [
+      "node",
+      "/opt/grom/dist/engines/claude-auth-runner.js",
+      options.credential ?? "subscription",
+    ],
     environmentSource: process.env,
     allowedEnvironmentNames: access.passthroughNames,
     forbiddenCredentialValues: options.forbiddenCredentialValues,
@@ -95,10 +100,7 @@ export async function observeClaudeSubscriptionAuth(options: {
     typeof output !== "object" ||
     (output as Record<string, unknown>).authenticated !== true
   ) {
-    throw new EngineExecutionError(
-      "Claude subscription OAuth profile is unavailable",
-      "provider_unavailable",
-    );
+    throw new EngineExecutionError("Claude credential is unavailable", "provider_unavailable");
   }
   return { authenticated: true };
 }
@@ -176,7 +178,10 @@ export class ClaudeSubscriptionEngine implements EngineAdapter<EngineRequest> {
               ? canonicalIssueAnalysisOutputSchema
               : canonicalIssueSpecificationOutputSchema,
         computeImage: options.computeImage ?? options.image,
-        forbiddenCredentialValues: options.forbiddenCredentialValues,
+        // The control plane receives provider credentials by design; repository compute and tool
+        // arguments must reject them along with the controller secrets.
+        forbiddenCredentialValues:
+          options.computeForbiddenCredentialValues ?? options.forbiddenCredentialValues,
         ...(options.brokerFactory === undefined ? {} : { brokerFactory: options.brokerFactory }),
         ...(options.now === undefined ? {} : { now: options.now }),
         ...(options.onToolEvent === undefined ? {} : { onToolEvent: options.onToolEvent }),

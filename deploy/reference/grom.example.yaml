@@ -14,6 +14,7 @@ engine:
   providers:
     codex:
       enabled: true
+      credential: api_key # api_key | subscription
       models:
         triage: gpt-6.2-sol
         specification: gpt-6.2-sol
@@ -24,7 +25,7 @@ engine:
         review: high
     claude:
       enabled: true
-      credential: gateway
+      credential: api_key # api_key | subscription | gateway
       models:
         triage: claude-opus-5-5
         specification: claude-opus-5-5

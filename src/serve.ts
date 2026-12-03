@@ -119,18 +119,23 @@ export interface RunningGromServe {
 
 export function codexProvisioningFailure(
   configuration: Pick<ServeConfiguration, "codexImage" | "codexHomePath">,
+  credential: "subscription" | "api_key" = "subscription",
+  environment: NodeJS.ProcessEnv = process.env,
 ): string | undefined {
   if (configuration.codexImage === undefined)
     return "enabled Codex provider requires GROM_CODEX_IMAGE";
-  if (configuration.codexHomePath === undefined) {
+  if (credential === "subscription" && configuration.codexHomePath === undefined) {
     return "enabled Codex provider requires GROM_CODEX_HOME";
+  }
+  if (credential === "api_key" && (environment.OPENAI_API_KEY ?? "").trim().length === 0) {
+    return "Codex api_key credential requires OPENAI_API_KEY";
   }
   return undefined;
 }
 
 export function claudeProvisioningFailure(
   configuration: Pick<ServeConfiguration, "claudeImage" | "claudeHomePath">,
-  credential: "subscription" | "gateway",
+  credential: "subscription" | "gateway" | "api_key",
   environment: NodeJS.ProcessEnv = process.env,
 ): string | undefined {
   if (configuration.claudeImage === undefined)
@@ -141,7 +146,19 @@ export function claudeProvisioningFailure(
   if (credential === "gateway" && !environment.ANTHROPIC_BASE_URL) {
     return "Claude gateway credential requires ANTHROPIC_BASE_URL";
   }
+  if (credential === "api_key" && (environment.ANTHROPIC_API_KEY ?? "").trim().length === 0) {
+    return "Claude api_key credential requires ANTHROPIC_API_KEY";
+  }
   return undefined;
+}
+
+// A credential home is mounted only for an enabled subscription provider. In any other mode a
+// path left in the environment is unused, so it is never validated.
+export function subscriptionHomePath(
+  provider: { readonly enabled: boolean; readonly credential: string },
+  homePath: string | undefined,
+): string | undefined {
+  return provider.enabled && provider.credential === "subscription" ? homePath : undefined;
 }
 
 export interface StartGromServeDependencies {
@@ -332,6 +349,8 @@ export async function startGromServe(
   const providerOutputSecrets = [
     process.env.ANTHROPIC_AUTH_TOKEN,
     process.env.CLAUDE_CODE_OAUTH_TOKEN,
+    process.env.ANTHROPIC_API_KEY,
+    process.env.OPENAI_API_KEY,
   ]
     .map((value) => value?.trim() ?? "")
     .filter((value) => value.length > 0);
@@ -359,7 +378,8 @@ export async function startGromServe(
   };
   const instanceConfig = loadInstanceConfig();
   const instanceDefaults = resolveGromConfig(instanceConfig, undefined).config;
-  const codexProvisioning = codexProvisioningFailure(configuration);
+  const codexCredential = instanceDefaults.engine.providers.codex.credential;
+  const codexProvisioning = codexProvisioningFailure(configuration, codexCredential);
   let codexRoutable = instanceDefaults.engine.providers.codex.enabled;
   if (codexRoutable && codexProvisioning !== undefined) {
     // An unprovisioned provider degrades its own runs; it must not restart-loop the coordinator.
@@ -380,18 +400,26 @@ export async function startGromServe(
       reasonCode: "provider_unavailable",
     });
   }
-  if (configuration.codexHomePath !== undefined) {
-    assertProtectedDirectory(configuration.codexHomePath, "Codex home");
+  const codexSubscriptionHome = subscriptionHomePath(
+    instanceDefaults.engine.providers.codex,
+    configuration.codexHomePath,
+  );
+  const claudeSubscriptionHome = subscriptionHomePath(
+    instanceDefaults.engine.providers.claude,
+    configuration.claudeHomePath,
+  );
+  if (codexSubscriptionHome !== undefined) {
+    assertProtectedDirectory(codexSubscriptionHome, "Codex home");
   }
-  if (configuration.claudeHomePath !== undefined) {
-    assertProtectedDirectory(configuration.claudeHomePath, "Claude home");
+  if (claudeSubscriptionHome !== undefined) {
+    assertProtectedDirectory(claudeSubscriptionHome, "Claude home");
   }
   const hostStatePath = resolveHostStatePath();
-  if (configuration.codexHomePath !== undefined) {
-    assertHostVisiblePath(configuration.codexHomePath, hostStatePath, "Codex home");
+  if (codexSubscriptionHome !== undefined) {
+    assertHostVisiblePath(codexSubscriptionHome, hostStatePath, "Codex home");
   }
-  if (configuration.claudeHomePath !== undefined) {
-    assertHostVisiblePath(configuration.claudeHomePath, hostStatePath, "Claude home");
+  if (claudeSubscriptionHome !== undefined) {
+    assertHostVisiblePath(claudeSubscriptionHome, hostStatePath, "Claude home");
   }
   assertHostVisiblePath(configuration.databasePath, hostStatePath, "GROM database");
   const registeredRepositories = configuration.githubRepositories ?? [
@@ -567,8 +595,10 @@ export async function startGromServe(
       itemCount: recoveredRunStatusComments,
     });
   }
-  // Container forbiddenCredentialValues covers only controller/GitHub secrets; Claude gateway
-  // tokens are passed via passthroughNames and scrubbed on coordinator outputs via outputKnownSecrets.
+  // Control-plane forbiddenCredentialValues covers only controller/GitHub secrets: provider tokens
+  // and API keys are deliberately passed into the provider container through its environment
+  // allowlist. The offline compute containers must never see them, so engines guard compute with
+  // outputKnownSecrets, which also scrubs coordinator outputs.
   const forbiddenCredentialValues = [privateKeyPem, webhookSecret];
   const quotaPolicy = {
     windowMs: instanceDefaults.quota.unreadable.windowMs,
@@ -657,7 +687,7 @@ export async function startGromServe(
     factories: {
       ...(!codexRoutable ||
       configuration.codexImage === undefined ||
-      configuration.codexHomePath === undefined
+      (codexCredential === "subscription" && configuration.codexHomePath === undefined)
         ? {}
         : {
             codex: (model: string, effort: "medium" | "high" | "xhigh") =>
@@ -666,10 +696,14 @@ export async function startGromServe(
                 delegate: new CodexSubscriptionEngine({
                   image: configuration.codexImage as string,
                   computeImage: configuration.codexImage as string,
-                  codexHomePath: configuration.codexHomePath as string,
+                  credential: codexCredential,
+                  ...(configuration.codexHomePath === undefined
+                    ? {}
+                    : { codexHomePath: configuration.codexHomePath }),
                   model,
                   effort,
                   forbiddenCredentialValues,
+                  computeForbiddenCredentialValues: outputKnownSecrets,
                   onToolEvent: async (event) => repository.appendModelInvocationToolEvent(event),
                 }),
                 policy: quotaPolicy,
@@ -695,6 +729,7 @@ export async function startGromServe(
                   model,
                   effort,
                   forbiddenCredentialValues,
+                  computeForbiddenCredentialValues: outputKnownSecrets,
                   onToolEvent: async (event) => repository.appendModelInvocationToolEvent(event),
                 }),
                 policy: quotaPolicy,

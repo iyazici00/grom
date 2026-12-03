@@ -10,6 +10,7 @@ import { EngineExecutionError } from "./engines/contract.js";
 import { codedError } from "./github-run-status-comment.js";
 import {
   claudeProvisioningFailure,
+  codexProvisioningFailure,
   drainReviewProcessorPool,
   loadServeConfiguration,
   startGromServe,
@@ -357,6 +358,103 @@ test("serve rejects credential files readable by other users", async (t) => {
   );
 });
 
+// A credential home is mounted only for an enabled subscription provider. A path left in the
+// environment after switching to an API key, or for a disabled provider, used to stop startup with
+// ENOENT although nothing would ever read that directory.
+test("serve ignores credential homes of providers that do not use a subscription", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-serve-stale-home-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const privateKeyPath = join(directory, "github-key.pem");
+  const webhookSecretPath = join(directory, "github-webhook");
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  writeFileSync(privateKeyPath, privateKey.export({ type: "pkcs8", format: "pem" }));
+  writeFileSync(webhookSecretPath, "webhook-secret\n");
+  chmodSync(privateKeyPath, 0o600);
+  chmodSync(webhookSecretPath, 0o600);
+  const configPath = join(directory, "grom.yaml");
+  // Without the keys both API-key providers stay unrouted, so no provider container is started.
+  const overridden = {
+    GROM_HOST_STATE_PATH: directory,
+    GROM_CONFIG_PATH: configPath,
+    OPENAI_API_KEY: undefined,
+    ANTHROPIC_API_KEY: undefined,
+  };
+  const previous = Object.fromEntries(
+    Object.keys(overridden).map((name) => [name, process.env[name]]),
+  );
+  for (const [name, value] of Object.entries(overridden)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+  t.after(() => {
+    for (const [name, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  const configuration = {
+    databasePath: join(directory, "grom.sqlite"),
+    listenHost: "127.0.0.1" as const,
+    listenPort: 0,
+    githubAppId: "4000001",
+    githubAppPrivateKeyPath: privateKeyPath,
+    githubWebhookSecretPath: webhookSecretPath,
+    githubInstallationId: "100000001",
+    githubRepositoryId: "200000001",
+    codexImage: `sha256:${"a".repeat(64)}`,
+    codexHomePath: join(tmpdir(), "grom-missing-codex-home", "codex-home"),
+    claudeImage: `sha256:${"b".repeat(64)}`,
+    claudeHomePath: join(tmpdir(), "grom-missing-claude-home", "claude-home"),
+  };
+  const dependencies = {
+    fetch: async (input: Parameters<typeof fetch>[0]) =>
+      String(input) === "https://api.github.com/app"
+        ? new Response(JSON.stringify({ id: 4000001, slug: "grom-app" }), { status: 200 })
+        : new Response(
+            JSON.stringify({
+              token: "installation-token",
+              expires_at: new Date(Date.now() + 60 * 60_000).toISOString(),
+            }),
+            { status: 201 },
+          ),
+  };
+  const providers = (codex: string, claude: string): string =>
+    `version: 1\nengine:\n  providers:\n    codex:\n${codex}    claude:\n${claude}`;
+  const cases: readonly [string, string][] = [
+    [
+      "API keys",
+      providers(
+        "      enabled: true\n      credential: api_key\n",
+        "      enabled: true\n      credential: api_key\n",
+      ),
+    ],
+    [
+      "disabled Claude subscription",
+      providers(
+        "      enabled: true\n      credential: api_key\n",
+        "      enabled: false\n      credential: subscription\n",
+      ),
+    ],
+  ];
+  for (const [name, config] of cases) {
+    writeFileSync(configPath, config);
+    const running = await startGromServe(configuration, dependencies);
+    try {
+      const health = await fetch(`${running.url}/healthz`);
+      assert.equal(health.status, 200, name);
+    } finally {
+      await running.close();
+    }
+  }
+
+  // The same missing directory still stops startup once a provider would actually mount it.
+  writeFileSync(
+    configPath,
+    providers("      enabled: true\n      credential: subscription\n", "      enabled: false\n"),
+  );
+  await assert.rejects(startGromServe(configuration, dependencies), /ENOENT/u);
+});
+
 // Startup cleanup deletes files under the snapshot parent. Losing credentials prevents startup,
 // while losing configuration can silently restore defaults.
 test("configured paths inside the snapshot parent are rejected by the serve configuration", () => {
@@ -520,8 +618,216 @@ test("Claude gateway passthrough tokens stay out of container forbiddenCredentia
     assert.ok(forbiddenBlocks.length > 0, path);
     assert.doesNotMatch(
       forbiddenBlocks.join("\n"),
-      /ANTHROPIC_AUTH_TOKEN|CLAUDE_CODE_OAUTH_TOKEN|extraCredentials|providerOutputSecrets|outputKnownSecrets/u,
+      /ANTHROPIC_AUTH_TOKEN|CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|OPENAI_API_KEY|extraCredentials|providerOutputSecrets|outputKnownSecrets/u,
       path,
     );
   }
+});
+
+// Provider API keys enter the control-plane container on purpose, so the offline compute
+// containers and coordinator outputs are guarded by the separate, complete secret list.
+test("both serve engines guard compute with every known provider secret", () => {
+  const source = readFileSync("src/serve.ts", "utf8");
+  const knownSecrets = /const providerOutputSecrets = \[([\s\S]*?)\]/u.exec(source)?.[1] ?? "";
+  for (const name of [
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+  ]) {
+    assert.match(knownSecrets, new RegExp(`process\\.env\\.${name},`, "u"), name);
+  }
+  assert.match(
+    source,
+    /const outputKnownSecrets = \[privateKeyPem, webhookSecret, \.\.\.providerOutputSecrets\];/u,
+  );
+  for (const engine of ["CodexSubscriptionEngine", "ClaudeSubscriptionEngine"]) {
+    const construction = new RegExp(`new ${engine}\\(\\{([\\s\\S]*?)\\n\\s*\\}\\),`, "u").exec(
+      source,
+    )?.[1];
+    assert.ok(construction !== undefined, engine);
+    assert.match(construction, /\bforbiddenCredentialValues,/u, engine);
+    assert.match(construction, /computeForbiddenCredentialValues: outputKnownSecrets,/u, engine);
+  }
+});
+
+test("provider provisioning names the missing input for every credential mode", () => {
+  const image = `sha256:${"a".repeat(64)}`;
+  assert.equal(
+    codexProvisioningFailure({ codexHomePath: "/var/lib/grom/codex-home" }),
+    "enabled Codex provider requires GROM_CODEX_IMAGE",
+  );
+  assert.equal(
+    codexProvisioningFailure({ codexImage: image }, "api_key", { OPENAI_API_KEY: "sk-fake" }),
+    undefined,
+  );
+  assert.equal(
+    codexProvisioningFailure({}, "api_key", { OPENAI_API_KEY: "sk-fake" }),
+    "enabled Codex provider requires GROM_CODEX_IMAGE",
+  );
+  assert.equal(
+    codexProvisioningFailure({ codexImage: image }),
+    "enabled Codex provider requires GROM_CODEX_HOME",
+  );
+  assert.equal(
+    codexProvisioningFailure({ codexImage: image, codexHomePath: "/var/lib/grom/codex-home" }),
+    undefined,
+  );
+  assert.equal(
+    codexProvisioningFailure({ codexImage: image }, "subscription", { OPENAI_API_KEY: "sk-fake" }),
+    "enabled Codex provider requires GROM_CODEX_HOME",
+  );
+  for (const environment of [{}, { OPENAI_API_KEY: "" }, { OPENAI_API_KEY: " \t\n" }]) {
+    assert.equal(
+      codexProvisioningFailure({ codexImage: image }, "api_key", environment),
+      "Codex api_key credential requires OPENAI_API_KEY",
+    );
+  }
+
+  const claudeHome = "/var/lib/grom/claude-home";
+  assert.equal(
+    claudeProvisioningFailure({ claudeHomePath: claudeHome }, "api_key", {
+      ANTHROPIC_API_KEY: "sk-ant-fake",
+    }),
+    "enabled Claude provider requires GROM_CLAUDE_IMAGE",
+  );
+  assert.equal(
+    claudeProvisioningFailure({ claudeImage: image }, "subscription", {}),
+    "Claude subscription credential requires GROM_CLAUDE_HOME",
+  );
+  assert.equal(
+    claudeProvisioningFailure({ claudeImage: image, claudeHomePath: claudeHome }, "subscription"),
+    undefined,
+  );
+  assert.equal(
+    claudeProvisioningFailure({ claudeImage: image }, "gateway", {}),
+    "Claude gateway credential requires ANTHROPIC_BASE_URL",
+  );
+  assert.equal(
+    claudeProvisioningFailure({ claudeImage: image }, "gateway", {
+      ANTHROPIC_BASE_URL: "https://gateway.example.invalid",
+    }),
+    undefined,
+  );
+  assert.equal(
+    claudeProvisioningFailure({ claudeImage: image }, "api_key", {
+      ANTHROPIC_API_KEY: "sk-ant-fake",
+    }),
+    undefined,
+  );
+  for (const environment of [
+    {},
+    { ANTHROPIC_API_KEY: "" },
+    { ANTHROPIC_API_KEY: "  " },
+    {
+      ANTHROPIC_AUTH_TOKEN: "gateway-token",
+      ANTHROPIC_BASE_URL: "https://gateway.example.invalid",
+    },
+  ]) {
+    assert.equal(
+      claudeProvisioningFailure(
+        { claudeImage: image, claudeHomePath: claudeHome },
+        "api_key",
+        environment,
+      ),
+      "Claude api_key credential requires ANTHROPIC_API_KEY",
+    );
+  }
+});
+
+async function startCodexApiKeyServe(
+  t: import("node:test").TestContext,
+  openAiApiKey: string | undefined,
+): Promise<readonly { readonly event: string; readonly reasonCode?: string }[]> {
+  const directory = mkdtempSync(join(tmpdir(), "grom-serve-codex-api-key-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const privateKeyPath = join(directory, "github-key.pem");
+  const webhookSecretPath = join(directory, "github-webhook");
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  writeFileSync(privateKeyPath, privateKey.export({ type: "pkcs8", format: "pem" }));
+  writeFileSync(webhookSecretPath, "webhook-secret\n");
+  chmodSync(privateKeyPath, 0o600);
+  chmodSync(webhookSecretPath, 0o600);
+  const configPath = join(directory, "grom.yaml");
+  writeFileSync(
+    configPath,
+    "version: 1\nengine:\n  providers:\n    codex:\n      credential: api_key\n",
+  );
+  const logDirectory = join(directory, "logs");
+  const previous = {
+    GROM_HOST_STATE_PATH: process.env.GROM_HOST_STATE_PATH,
+    GROM_CONFIG_PATH: process.env.GROM_CONFIG_PATH,
+    OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+  };
+  t.after(() => {
+    for (const [name, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  process.env.GROM_HOST_STATE_PATH = directory;
+  process.env.GROM_CONFIG_PATH = configPath;
+  if (openAiApiKey === undefined) delete process.env.OPENAI_API_KEY;
+  else process.env.OPENAI_API_KEY = openAiApiKey;
+
+  const running = await startGromServe(
+    {
+      databasePath: join(directory, "grom.sqlite"),
+      listenHost: "127.0.0.1",
+      listenPort: 0,
+      githubAppId: "4000001",
+      githubAppPrivateKeyPath: privateKeyPath,
+      githubWebhookSecretPath: webhookSecretPath,
+      githubInstallationId: "100000001",
+      githubRepositoryId: "200000001",
+      codexImage: `sha256:${"a".repeat(64)}`,
+      logFile: {
+        directory: logDirectory,
+        maxFileBytes: 1024 * 1024,
+        maxFiles: 4,
+        maxTotalBytes: 4 * 1024 * 1024,
+      },
+    },
+    {
+      fetch: async (input) =>
+        String(input) === "https://api.github.com/app"
+          ? new Response(JSON.stringify({ id: 4000001, slug: "grom-app" }), { status: 200 })
+          : new Response(
+              JSON.stringify({
+                token: "installation-token",
+                expires_at: new Date(Date.now() + 60 * 60_000).toISOString(),
+              }),
+              { status: 201 },
+            ),
+    },
+  );
+  await running.close();
+  const log = readFileSync(join(logDirectory, "grom.jsonl"), "utf8");
+  if (openAiApiKey !== undefined) assert.doesNotMatch(log, new RegExp(openAiApiKey, "u"));
+  return log
+    .trimEnd()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { event: string; reasonCode?: string });
+}
+
+// An API-key Codex has no credential home: requiring GROM_CODEX_HOME would silently drop the
+// only routable provider of the default configuration.
+test("a Codex API-key serve stays routable without GROM_CODEX_HOME", async (t) => {
+  const records = await startCodexApiKeyServe(t, "sk-fake-openai-key-for-tests");
+  assert.deepEqual(
+    records.map(({ event }) => event),
+    ["server.start", "server.stop"],
+  );
+});
+
+test("a Codex API-key serve without OPENAI_API_KEY degrades Codex instead of the start", async (t) => {
+  const records = await startCodexApiKeyServe(t, undefined);
+  assert.deepEqual(
+    records.filter(({ reasonCode }) => reasonCode !== undefined).map((r) => r.reasonCode),
+    ["provider_unavailable"],
+  );
+  assert.deepEqual(
+    records.filter(({ event }) => event.startsWith("server.")).map(({ event }) => event),
+    ["server.start", "server.stop"],
+  );
 });

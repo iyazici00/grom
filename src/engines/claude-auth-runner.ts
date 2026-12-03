@@ -1,9 +1,10 @@
 import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
-import { claudeAuthenticated } from "./claude-auth-status.js";
+import { claudeAuthenticated, parseClaudeAuthMode } from "./claude-auth-status.js";
 
 const architecture = process.arch === "arm64" ? "arm64" : process.arch === "x64" ? "x64" : null;
-if (process.platform !== "linux" || architecture === null) {
+const mode = parseClaudeAuthMode(process.argv[2]);
+if (process.platform !== "linux" || architecture === null || mode === undefined) {
   process.stdout.write(JSON.stringify({ authenticated: false }));
   process.exitCode = 2;
 } else {
@@ -26,9 +27,7 @@ if (process.platform !== "linux" || architecture === null) {
     status !== null && typeof status === "object" && !Array.isArray(status)
       ? (status as Record<string, unknown>)
       : {};
-  // In subscription mode the container has no gateway variables at all, so they reveal the mode.
-  const gateway = (process.env.ANTHROPIC_BASE_URL ?? "").length > 0;
-  const authenticated = claudeAuthenticated(result.status, record, gateway);
+  const authenticated = claudeAuthenticated(result.status, record, mode);
   process.stdout.write(JSON.stringify({ authenticated }));
   if (!authenticated) process.exitCode = 1;
 }

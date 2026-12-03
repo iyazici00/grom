@@ -98,6 +98,14 @@ if (!["source", "context", "review", "analysis", "specification"].includes(stage
   fail("--stage must be source, context, review, analysis or specification");
 if (!["faulty", "fixed"].includes(evalVariant)) fail("--eval-variant must be faulty or fixed");
 if (!["codex", "claude"].includes(engineKind)) fail("--engine must be codex or claude");
+const claudeCredential = process.env.GROM_STAND_CLAUDE_CREDENTIAL || "gateway";
+const codexCredential = process.env.GROM_STAND_CODEX_CREDENTIAL || "subscription";
+if (!["gateway", "api_key"].includes(claudeCredential)) {
+  fail("GROM_STAND_CLAUDE_CREDENTIAL must be gateway or api_key");
+}
+if (!["subscription", "api_key"].includes(codexCredential)) {
+  fail("GROM_STAND_CODEX_CREDENTIAL must be subscription or api_key");
+}
 if (evalCaseId !== null && selectedCase === undefined) fail(`unknown eval case: ${evalCaseId}`);
 if (evalVariant === "fixed" && selectedCase?.fixed_head_sha === undefined) {
   fail(`eval case ${evalCaseId} has no fixed twin`);
@@ -1430,14 +1438,22 @@ function createStandEngine(environment, profile) {
   if (!pinnedImage.test(computeImage)) {
     fail(`${profile} stage requires digest-pinned GROM_STAND_COMPUTE_IMAGE`);
   }
-  if (
+  if (engineKind === "claude" && claudeCredential === "api_key") {
+    if (!(process.env.ANTHROPIC_API_KEY ?? "").trim()) {
+      fail("Claude api_key stand requires ANTHROPIC_API_KEY");
+    }
+  } else if (
     engineKind === "claude" &&
     (!(process.env.ANTHROPIC_BASE_URL ?? "") ||
       (!(process.env.ANTHROPIC_AUTH_TOKEN ?? "") && !(process.env.CLAUDE_CODE_OAUTH_TOKEN ?? "")))
   ) {
     fail("Claude stand requires the existing gateway URL and token environment");
   }
-  if (engineKind === "codex" && isolatedCredentialDirectory === null) {
+  if (engineKind === "codex" && codexCredential === "api_key") {
+    if (!(process.env.OPENAI_API_KEY ?? "").trim()) {
+      fail("Codex api_key stand requires OPENAI_API_KEY");
+    }
+  } else if (engineKind === "codex" && isolatedCredentialDirectory === null) {
     isolatedCredentialDirectory = isolateCodexCredential();
   }
   const claudeProfile =
@@ -1465,19 +1481,22 @@ function createStandEngine(environment, profile) {
       ? new ClaudeSubscriptionEngine({
           image: providerImage,
           computeImage,
-          credential: "gateway",
-          ...(process.env.GROM_STAND_CLAUDE_GATEWAY_CA
+          credential: claudeCredential,
+          ...(claudeCredential === "gateway" && process.env.GROM_STAND_CLAUDE_GATEWAY_CA
             ? { gatewayCaPath: process.env.GROM_STAND_CLAUDE_GATEWAY_CA }
             : {}),
           ...claudeProfile,
-          forbiddenCredentialValues: forbiddenCredentials(),
+          forbiddenCredentialValues: controlPlaneForbiddenCredentials(),
+          computeForbiddenCredentialValues: forbiddenCredentials(),
         })
       : new CodexSubscriptionEngine({
           image: providerImage,
           computeImage,
           ...codexProfile,
-          codexHomePath: isolatedCredentialDirectory,
-          forbiddenCredentialValues: forbiddenCredentials(),
+          credential: codexCredential,
+          ...(codexCredential === "api_key" ? {} : { codexHomePath: isolatedCredentialDirectory }),
+          forbiddenCredentialValues: controlPlaneForbiddenCredentials(),
+          computeForbiddenCredentialValues: forbiddenCredentials(),
         });
   return { engine, providerImage, computeImage };
 }
@@ -1621,12 +1640,23 @@ function localContextApi({
   };
 }
 
+// Provider keys and tokens are deliberately handed to the provider control-plane container, so
+// they must stay out of its forbidden list; the container layer rejects allowed forbidden values.
+function controlPlaneForbiddenCredentials() {
+  return [process.env.GITHUB_TOKEN, process.env.GH_TOKEN].filter(
+    (value) => typeof value === "string" && value.length > 0,
+  );
+}
+
+// Every secret the stand knows: forbidden in offline compute containers and tool arguments, and
+// rejected wherever the stand checks checkouts or outputs for known secrets.
 function forbiddenCredentials() {
   return [
-    process.env.GITHUB_TOKEN,
-    process.env.GH_TOKEN,
+    ...controlPlaneForbiddenCredentials(),
     process.env.OPENAI_API_KEY,
     process.env.ANTHROPIC_API_KEY,
+    process.env.ANTHROPIC_AUTH_TOKEN,
+    process.env.CLAUDE_CODE_OAUTH_TOKEN,
   ].filter((value) => typeof value === "string" && value.length > 0);
 }
 

@@ -425,12 +425,16 @@ test("Claude control-plane auth probe is bounded and exposes no account data", a
     },
   });
   assert.deepEqual(authenticated, { authenticated: true });
-  assert.deepEqual(captured?.command, ["node", "/opt/grom/dist/engines/claude-auth-runner.js"]);
+  assert.deepEqual(captured?.command, [
+    "node",
+    "/opt/grom/dist/engines/claude-auth-runner.js",
+    "subscription",
+  ]);
   assert.equal(captured?.stdin, undefined);
   assert.equal(captured?.maxOutputBytes, 4_096);
 });
 
-test("a missing Claude OAuth profile is a provider outage, not an unclassified crash", async () => {
+test("a missing Claude credential is a provider outage, not an unclassified crash", async () => {
   await assert.rejects(
     observeClaudeSubscriptionAuth({
       image: `sha256:${"d".repeat(64)}`,
@@ -446,4 +450,144 @@ test("a missing Claude OAuth profile is a provider outage, not an unclassified c
     (error: unknown) =>
       error instanceof EngineExecutionError && error.code === "provider_unavailable",
   );
+});
+
+test("the API-key auth probe names its mode and forwards only the key and proxies", async () => {
+  let captured: AnalysisContainerRequest | undefined;
+  const controlPlaneSecrets = ["fake-private-key-pem", "fake-webhook-secret"];
+  await observeClaudeSubscriptionAuth({
+    image: `sha256:${"d".repeat(64)}`,
+    credential: "api_key",
+    snapshotPath: "/workspace",
+    forbiddenCredentialValues: controlPlaneSecrets,
+    runner: {
+      async run(input) {
+        captured = input;
+        return result({ authenticated: true });
+      },
+    },
+  });
+  assert.deepEqual(captured?.command, [
+    "node",
+    "/opt/grom/dist/engines/claude-auth-runner.js",
+    "api_key",
+  ]);
+  assert.deepEqual(captured?.allowedEnvironmentNames, [
+    "ANTHROPIC_API_KEY",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "NODE_USE_ENV_PROXY",
+  ]);
+  assert.deepEqual(captured?.providerControlPlane, { kind: "claude_api_key" });
+  assert.deepEqual(captured?.forbiddenCredentialValues, controlPlaneSecrets);
+});
+
+test("the gateway auth probe names its mode", async () => {
+  let captured: AnalysisContainerRequest | undefined;
+  await observeClaudeSubscriptionAuth({
+    image: `sha256:${"d".repeat(64)}`,
+    credential: "gateway",
+    snapshotPath: "/workspace",
+    forbiddenCredentialValues: [],
+    runner: {
+      async run(input) {
+        captured = input;
+        return result({ authenticated: true });
+      },
+    },
+  });
+  assert.equal(captured?.command[2], "gateway");
+  assert.equal(captured?.allowedEnvironmentNames.includes("ANTHROPIC_API_KEY"), false);
+});
+
+test("the Claude descriptor reports the configured credential", () => {
+  const base = {
+    image: `sha256:${"d".repeat(64)}`,
+    model: "claude-opus-4-7",
+    effort: "high" as const,
+    forbiddenCredentialValues: [],
+  };
+  const cases = [
+    {
+      engine: new ClaudeSubscriptionEngine({ ...base, claudeHomePath: "/operator/claude-home" }),
+      credentialMode: "claude_subscription_oauth",
+      required: ["CLAUDE_CONFIG_DIR"],
+    },
+    {
+      engine: new ClaudeSubscriptionEngine({ ...base, credential: "gateway" }),
+      credentialMode: "claude_gateway",
+      required: [
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_CUSTOM_HEADERS",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL",
+      ],
+    },
+    {
+      engine: new ClaudeSubscriptionEngine({ ...base, credential: "api_key" }),
+      credentialMode: "claude_api_key",
+      required: ["ANTHROPIC_API_KEY"],
+    },
+  ];
+  for (const { engine, credentialMode, required } of cases) {
+    assert.equal(engine.descriptor.credentialMode, credentialMode);
+    assert.equal(engine.descriptor.quotaVisibility, "unreadable");
+    assert.deepEqual(engine.descriptor.requiredEnvironmentNames, required);
+    assert.equal("observeQuota" in engine, false);
+  }
+});
+
+async function brokerSecrets(options: {
+  readonly forbiddenCredentialValues: readonly string[];
+  readonly computeForbiddenCredentialValues?: readonly string[];
+}): Promise<readonly string[] | undefined> {
+  const nowMs = 1_000;
+  let knownSecrets: readonly string[] | undefined;
+  const adapter = new ClaudeSubscriptionEngine({
+    image: `sha256:${"d".repeat(64)}`,
+    claudeHomePath: "/operator/claude-home",
+    model: "claude-opus-4-7",
+    effort: "high",
+    ...options,
+    turnDriver: {
+      cacheSemantics: "claude" as const,
+      async runTurn() {
+        return {
+          rawOutput,
+          toolTrace: [],
+          usage: {
+            inputTokens: 10,
+            cachedInputTokens: 0,
+            cacheWriteInputTokens: 0,
+            outputTokens: 5,
+            reasoningTokens: 0,
+          },
+        };
+      },
+    },
+    brokerFactory: (brokerOptions) => {
+      knownSecrets = brokerOptions.knownSecrets;
+      return { execute: async () => assert.fail("unexpected tool call") } as never;
+    },
+    now: () => nowMs,
+  });
+  await executeEngine(adapter, request(nowMs), new AbortController().signal, () => nowMs);
+  return knownSecrets;
+}
+
+// Provider keys enter the control plane on purpose, so only the compute list may name them.
+test("repository compute guards the compute secret list and falls back to the control list", async () => {
+  const controlPlane = ["fake-private-key-pem", "fake-webhook-secret"];
+  const compute = [...controlPlane, "sk-ant-fake-test-key"];
+  assert.deepEqual(
+    await brokerSecrets({
+      forbiddenCredentialValues: controlPlane,
+      computeForbiddenCredentialValues: compute,
+    }),
+    compute,
+  );
+  assert.deepEqual(await brokerSecrets({ forbiddenCredentialValues: controlPlane }), controlPlane);
 });

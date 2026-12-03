@@ -77,7 +77,7 @@ test("specification stand builds the production-shaped exact-base context withou
         items: [],
       },
       expected_context_manifest_digest:
-        "sha256:04b418310bc6dd331ae09b37b58d2a90e6ca921bb2f6bf2d59397625786933f3",
+        "sha256:a4b95ec5d3ad244ba6c3485b7d2dae4967ed9b17e6e019df109b745672c51161",
       specification_revision: 3,
       issue,
       issue_analysis: {
@@ -520,7 +520,12 @@ test("analysis stand builds the production triage context and keeps its case clo
       expected_context_manifest_digest: null,
       issue,
     };
-    const run = (candidate: Record<string, unknown>, stage: string) => {
+    const run = (
+      candidate: Record<string, unknown>,
+      stage: string,
+      environment: Record<string, string> = {},
+      extraArguments: readonly string[] = [],
+    ) => {
       writeFileSync(inputPath, JSON.stringify(candidate));
       return spawnSync(
         process.execPath,
@@ -530,8 +535,9 @@ test("analysis stand builds the production triage context and keeps its case clo
           `--repo-root=${repository}`,
           `--issue-input=${inputPath}`,
           `--stage=${stage}`,
+          ...extraArguments,
         ],
-        { cwd: resolve("."), encoding: "utf8" },
+        { cwd: resolve("."), encoding: "utf8", env: { ...process.env, ...environment } },
       );
     };
     const lines = (stdout: string) =>
@@ -575,6 +581,36 @@ test("analysis stand builds the production triage context and keeps its case clo
     const asSpecification = run(sealed, "specification");
     assert.equal(asSpecification.status, 2);
     assert.match(asSpecification.stderr, /specification stage requires/);
+
+    const unknownCredential = run(sealed, "context", { GROM_STAND_CODEX_CREDENTIAL: "gateway" });
+    assert.equal(unknownCredential.status, 2);
+    assert.match(
+      unknownCredential.stderr,
+      /GROM_STAND_CODEX_CREDENTIAL must be subscription or api_key/,
+    );
+
+    // Fake digests pass image pinning; the credential check fails before any container starts.
+    const images = {
+      GROM_STAND_CLAUDE_IMAGE: `sha256:${"a".repeat(64)}`,
+      GROM_STAND_CODEX_IMAGE: `sha256:${"b".repeat(64)}`,
+      GROM_STAND_COMPUTE_IMAGE: `sha256:${"c".repeat(64)}`,
+    };
+    const claudeWithoutKey = run(sealed, "analysis", {
+      ...images,
+      GROM_STAND_CLAUDE_CREDENTIAL: "api_key",
+      ANTHROPIC_API_KEY: "",
+    });
+    assert.equal(claudeWithoutKey.status, 2);
+    assert.match(claudeWithoutKey.stderr, /Claude api_key stand requires ANTHROPIC_API_KEY/);
+
+    const codexWithoutKey = run(
+      sealed,
+      "analysis",
+      { ...images, GROM_STAND_CODEX_CREDENTIAL: "api_key", OPENAI_API_KEY: " " },
+      ["--engine=codex"],
+    );
+    assert.equal(codexWithoutKey.status, 2);
+    assert.match(codexWithoutKey.stderr, /Codex api_key stand requires OPENAI_API_KEY/);
 
     const duplicateCandidate = run(
       {
