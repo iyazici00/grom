@@ -1,0 +1,16 @@
+# The Claude provider image is built locally and never published: it installs the proprietary
+# @anthropic-ai/claude-agent-sdk (see NOTICE). This file is separate from compose.yaml because
+# Compose interpolates every service in a file regardless of profile.
+#
+# GROM_CLAUDE_CONTEXT is either an absolute path to a local GROM checkout or the pinned Git URL
+# https://github.com/onecraft-ai/grom.git#<40-char-sha>. Build with
+#   docker compose -f compose.claude.yaml --profile claude build claude-image
+# and put the sha256:... ID from `docker image inspect --format '{{.Id}}'` of the image below
+# into GROM_CLAUDE_IMAGE.
+services:
+  claude-image:
+    profiles: ["claude"]
+    image: grom-claude:0.16.0
+    build:
+      context: ${GROM_CLAUDE_CONTEXT:?set GROM_CLAUDE_CONTEXT to your local GROM checkout path or https://github.com/onecraft-ai/grom.git#<40-char-sha>}
+      dockerfile: docker/claude.Dockerfile

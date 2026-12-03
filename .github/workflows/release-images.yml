@@ -1,0 +1,209 @@
+name: Release images
+
+# A manual dispatch is always a dry run: it builds both images for both platforms but never logs
+# in, pushes, attests, or edits a Release, even when dispatched on a tag ref.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    # The arm64 half runs npm ci and tsc under QEMU emulation.
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    outputs:
+      grom_digest: ${{ steps.build-grom.outputs.digest }}
+      codex_digest: ${{ steps.build-codex.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check release version consistency
+        run: |
+          set -euo pipefail
+          package_version="$(node -p 'require("./package.json").version')"
+          source_version="$(sed -n 's/^export const GROM_VERSION = "\([^"]*\)";$/\1/p' src/version.ts)"
+          label_version="$(sed -n 's/.*org\.opencontainers\.image\.version="\([^"]*\)".*/\1/p' Dockerfile)"
+          echo "package.json: ${package_version}"
+          echo "src/version.ts GROM_VERSION: ${source_version}"
+          echo "Dockerfile org.opencontainers.image.version: ${label_version}"
+          if [ -z "${package_version}" ] \
+            || [ "${source_version}" != "${package_version}" ] \
+            || [ "${label_version}" != "${package_version}" ]; then
+            echo "::error::package.json, src/version.ts, and the Dockerfile version label must declare the same version"
+            exit 1
+          fi
+          # A tag push releases the pushed tag; a dry run checks the tag this source would get.
+          # The Release notes renderer owns the format, so a tag it would refuse after the push
+          # (for example v0.17.0+build.1) stops here, before anything is built or pushed.
+          release_tag="v${package_version}"
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            release_tag="${GITHUB_REF_NAME}"
+          fi
+          if ! node scripts/release-image-notes.mjs --check-tag "${release_tag}" > /dev/null; then
+            echo "::error::release tag ${release_tag} is not v<major>.<minor>.<patch>[-<prerelease>]; nothing was built or pushed"
+            exit 1
+          fi
+          if [ "${release_tag}" != "v${package_version}" ]; then
+            echo "::error::tag ${release_tag} does not match source version v${package_version}"
+            exit 1
+          fi
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          image: docker.io/tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=docker.io/moby/buildkit@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
+
+      - if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta-grom
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/onecraft-ai/grom
+          flavor: latest=false
+          tags: type=semver,pattern={{version}}
+          labels: |
+            org.opencontainers.image.title=GROM
+            org.opencontainers.image.description=GROM coordinator: self-hosted GitHub App for issue triage, specification, and code review
+
+      # Dry runs have no semver tag; with push disabled the multi-platform result stays in the
+      # build cache, which is all a dry run needs.
+      - id: build-grom
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+          tags: ${{ steps.meta-grom.outputs.tags }}
+          labels: ${{ steps.meta-grom.outputs.labels }}
+          sbom: generator=docker.io/docker/buildkit-syft-scanner@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
+          provenance: mode=max
+
+      - id: meta-codex
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/onecraft-ai/grom-codex
+          flavor: latest=false
+          tags: type=semver,pattern={{version}}
+          labels: |
+            org.opencontainers.image.title=GROM Codex provider
+            org.opencontainers.image.description=Codex CLI provider image for GROM; installs @openai/codex
+
+      - id: build-codex
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/codex.Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+          tags: ${{ steps.meta-codex.outputs.tags }}
+          labels: ${{ steps.meta-codex.outputs.labels }}
+          sbom: generator=docker.io/docker/buildkit-syft-scanner@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
+          provenance: mode=max
+
+      # Storage records would need the artifact-metadata permission, which this job does not hold.
+      - if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/onecraft-ai/grom
+          subject-digest: ${{ steps.build-grom.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/onecraft-ai/grom-codex
+          subject-digest: ${{ steps.build-codex.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+  publish-release-digests:
+    needs: build-and-push
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The Release notes tell operators to pull these digests without a GHCR login, and the first
+      # push of a package creates it private. An empty Docker config holds no credentials, so this
+      # resolves both manifests exactly as such an operator would, before the Release is touched.
+      - name: Verify anonymous pulls of the published digests
+        env:
+          GROM_DIGEST: ${{ needs.build-and-push.outputs.grom_digest }}
+          CODEX_DIGEST: ${{ needs.build-and-push.outputs.codex_digest }}
+        run: |
+          set -euo pipefail
+          anonymous_config="$(mktemp -d)"
+          failed=0
+          for reference in \
+            "ghcr.io/onecraft-ai/grom@${GROM_DIGEST}" \
+            "ghcr.io/onecraft-ai/grom-codex@${CODEX_DIGEST}"; do
+            if ! [[ "${reference}" =~ @sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::build-and-push reported no sha256 digest for ${reference}"
+              failed=1
+            elif DOCKER_CONFIG="${anonymous_config}" docker manifest inspect "${reference}" > /dev/null; then
+              echo "Anonymous pull resolves ${reference}"
+            else
+              echo "::error::${reference} cannot be pulled without credentials. A first push creates private GHCR packages: set the visibility of the grom and grom-codex packages to Public in the GitHub Packages settings (https://github.com/orgs/onecraft-ai/packages), then re-run the publish-release-digests job. The GitHub Release was not modified."
+              failed=1
+            fi
+          done
+          exit "${failed}"
+
+      - name: Publish pinned image digests in the Release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          SOURCE_SHA: ${{ github.sha }}
+          GROM_DIGEST: ${{ needs.build-and-push.outputs.grom_digest }}
+          CODEX_DIGEST: ${{ needs.build-and-push.outputs.codex_digest }}
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          if gh release view "${RELEASE_TAG}" --json body --template '{{.body}}' \
+            > "${work}/body.md" 2> "${work}/view.err"; then
+            node scripts/release-image-notes.mjs < "${work}/body.md" > "${work}/notes.md"
+            gh release edit "${RELEASE_TAG}" --notes-file "${work}/notes.md"
+          elif grep -qx 'release not found' "${work}/view.err"; then
+            node scripts/release-image-notes.mjs < /dev/null > "${work}/notes.md"
+            # An existing Release keeps the prerelease state its author chose; only a Release
+            # created here derives it from the SemVer prerelease suffix of the tag.
+            create_flags=(--verify-tag)
+            if [[ "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+- ]]; then
+              create_flags+=(--prerelease)
+            fi
+            gh release create "${RELEASE_TAG}" "${create_flags[@]}" --notes-file "${work}/notes.md"
+          else
+            cat "${work}/view.err" >&2
+            exit 1
+          fi

@@ -7,9 +7,26 @@ This product includes software developed at OneCraft AI (https://github.com/onec
 
 ## Third-Party Runtime & Provider Notices
 
-GROM distributes source code under the Apache License, Version 2.0. Prebuilt
-container images are NOT distributed by this repository; operators build
-coordinator and provider images locally from the provided Dockerfiles.
+GROM distributes source code under the Apache License, Version 2.0.
+
+Prebuilt multi-arch (`linux/amd64`, `linux/arm64`) OCI images are published for
+releases, with pinned digests in the GitHub Release notes of each tag:
+- `ghcr.io/onecraft-ai/grom`: the coordinator, built from `Dockerfile`;
+- `ghcr.io/onecraft-ai/grom-codex`: the Codex provider, built from
+  `docker/codex.Dockerfile`; installs `@openai/codex` (Apache License,
+  Version 2.0).
+
+The Claude provider image (`grom-claude`, `docker/claude.Dockerfile`)
+is NOT distributed as a prebuilt image, because
+`@anthropic-ai/claude-agent-sdk` is distributed by Anthropic PBC under
+proprietary terms. Operators who use Claude build that image locally from
+`docker/claude.Dockerfile`.
+
+The published images also contain third-party software under its own licenses:
+the Debian-based Node.js base image in both images, Git and the Docker CLI in
+the coordinator image, and the npm packages each image installs (including the
+dependencies listed below) together with their license files. Each published
+image carries an SBOM attestation that lists its contents.
 
 ### Coordinator Runtime Dependencies (`package.json`)
 - `ajv` (MIT License)

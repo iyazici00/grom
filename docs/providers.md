@@ -7,6 +7,7 @@ Neither provider is mandatory: you can run Codex-only, Claude-only, or both side
 ## Supported Providers
 
 ### 1. Codex (`docker/codex.Dockerfile`)
+- **Image:** Prebuilt multi-arch image `ghcr.io/onecraft-ai/grom-codex`, built from `docker/codex.Dockerfile`. Pin it by the digest listed in the GitHub Release notes and `docker pull` it explicitly (see [`self-hosting.md`](self-hosting.md#3-pull-the-container-images)).
 - **Default models:** `gpt-6.2-sol` (`triage`, `specification`, `review`), effort `high`
 - **Runtime:** `@openai/codex` (`codex-cli 0.156.1`) via `codex app-server`
 - **Hosted web:** Native live web search (`web_search: "live"`) normalized through structured provider events
@@ -15,6 +16,7 @@ Neither provider is mandatory: you can run Codex-only, Claude-only, or both side
   - **`subscription` (default when omitted):** Mounts a pre-authenticated read/write `GROM_CODEX_HOME` (`codex-home`, mode `0700`); GROM reads the ChatGPT quota from it.
 
 ### 2. Claude (`docker/claude.Dockerfile`)
+- **Image:** No prebuilt image is distributed, because the image installs the proprietary `@anthropic-ai/claude-agent-sdk` (see [`NOTICE`](../NOTICE)). Build it locally with `docker compose -f compose.claude.yaml --profile claude build claude-image` and pin the resulting image ID in `GROM_CLAUDE_IMAGE` (see [`self-hosting.md`](self-hosting.md#claude-provider-image-local-build)).
 - **Default models:** `claude-opus-5-5` (`triage`, `specification`, `review`), effort `high`
 - **Runtime:** `@anthropic-ai/claude-agent-sdk` (`0.3.281`)
 - **Hosted web:** Built-in `WebSearch` and `WebFetch` normalized into structured `web_search` / `web_open` observations

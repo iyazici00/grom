@@ -1,6 +1,6 @@
 services:
   coordinator:
-    image: ${GROM_IMAGE:?set GROM_IMAGE to the built coordinator image digest or tag}
+    image: ${GROM_IMAGE:?set GROM_IMAGE to the pinned coordinator image, for example ghcr.io/onecraft-ai/grom@sha256:<digest>}
     restart: unless-stopped
     init: true
     user: "${GROM_UID:?set GROM_UID}:${GROM_GID:?set GROM_GID}"

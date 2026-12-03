@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -47,16 +47,18 @@ test("grom init creates a non-secret deployment layout and never overwrites file
     assert.equal(second.status, 0, second.stderr);
     const firstResult = JSON.parse(first.stdout) as { created: string[]; preserved: string[] };
     const secondResult = JSON.parse(second.stdout) as { created: string[]; preserved: string[] };
-    assert.equal(firstResult.created.length, 4);
+    assert.equal(firstResult.created.length, 5);
+    assert.ok(firstResult.created.includes(join(directory, "compose.claude.yaml")));
     assert.equal(secondResult.created.length, 0);
-    assert.equal(secondResult.preserved.length, 4);
+    assert.equal(secondResult.preserved.length, 5);
     const compose = readFileSync(join(directory, "compose.yaml"), "utf8");
     const environment = readFileSync(join(directory, ".env.example"), "utf8");
     const config = readFileSync(join(directory, "config", "grom.yaml"), "utf8");
     const registry = JSON.parse(
       readFileSync(join(directory, "config", "repositories.json"), "utf8"),
     ) as { repositories: Array<{ owner: string; name: string }> };
-    assert.match(compose, new RegExp(`image: \\$\\{GROM_IMAGE:-grom:${packageVersion}\\}`));
+    assert.match(compose, /^ {4}image: \$\{GROM_IMAGE:\?set GROM_IMAGE to the digest-pinned /m);
+    assert.match(environment, /^GROM_IMAGE=$/m);
     assert.doesNotMatch(environment, /GROM_VALIDATION_IMAGE/);
     assert.match(compose, /user: "\$\{GROM_UID:\?set GROM_UID\}:\$\{GROM_GID:\?set GROM_GID\}"/);
     assert.doesNotMatch(compose, /build:/);
@@ -73,6 +75,107 @@ test("grom init creates a non-secret deployment layout and never overwrites file
       registry.repositories.map(({ owner, name }) => `${owner}/${name}`),
       ["octocat/hello-world"],
     );
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+const initUsage = "Usage: grom init --directory <path> [--host-state-path <host-path>]\n";
+
+test("grom init accepts --host-state-path in both forms and either order", () => {
+  const forms: ReadonlyArray<(directory: string) => readonly string[]> = [
+    (directory) => ["--directory", directory, "--host-state-path", "/srv/grom/data"],
+    (directory) => ["--host-state-path", "/srv/grom/data", "--directory", directory],
+    (directory) => [`--directory=${directory}`, "--host-state-path=/srv/grom/data"],
+    (directory) => ["--host-state-path=/srv/grom/data", `--directory=${directory}`],
+    (directory) => ["--host-state-path=/srv/grom/data/", "--directory", directory],
+  ];
+  for (const form of forms) {
+    const directory = mkdtempSync(join(tmpdir(), "grom-init-"));
+    try {
+      const argv = form(directory);
+      const result = spawnSync(process.execPath, [cliPath, "init", ...argv], { encoding: "utf8" });
+      assert.equal(result.status, 0, `${argv.join(" ")}: ${result.stderr}`);
+      assert.equal(JSON.parse(result.stdout).created.length, 5);
+      const environment = readFileSync(join(directory, ".env.example"), "utf8");
+      assert.match(environment, /^GROM_HOST_STATE_PATH=\/srv\/grom\/data$/mu);
+      assert.match(environment, /^GROM_DATABASE_PATH=\/srv\/grom\/data\/grom\.sqlite$/mu);
+      assert.match(environment, /^GROM_LOG_DIRECTORY=\/srv\/grom\/data\/logs$/mu);
+      assert.ok(!environment.includes(directory), argv.join(" "));
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  }
+});
+
+test("grom init rejects malformed arguments with a usage error and creates nothing", () => {
+  const cases = (directory: string): ReadonlyArray<readonly string[]> => [
+    [],
+    ["--directory"],
+    ["--directory="],
+    ["--directory", ""],
+    ["--host-state-path", "/srv/grom/data"],
+    ["--directory", directory, "--host-state-path"],
+    ["--directory", directory, "--host-state-path="],
+    ["--directory", directory, "--host-state-path", ""],
+    ["--directory", "--host-state-path", "/srv/grom/data"],
+    ["--directory", directory, "--host-state-path", "--directory"],
+    ["--directory", directory, "--directory", directory],
+    [`--directory=${directory}`, "--directory", directory],
+    ["--directory", directory, "--host-state-path=/srv/a", "--host-state-path", "/srv/b"],
+    ["--directory", directory, "--unknown", "value"],
+    ["--directory", directory, "--unknown=value"],
+    [directory],
+    ["--directory", directory, "extra"],
+  ];
+  const directory = mkdtempSync(join(tmpdir(), "grom-init-"));
+  try {
+    for (const argv of cases(directory)) {
+      const result = spawnSync(process.execPath, [cliPath, "init", ...argv], {
+        encoding: "utf8",
+        cwd: directory,
+      });
+      assert.equal(result.status, 2, `${JSON.stringify(argv)}: ${result.stderr}`);
+      assert.equal(result.stdout, "", JSON.stringify(argv));
+      assert.equal(result.stderr, initUsage, JSON.stringify(argv));
+      assert.deepEqual(readdirSync(directory), [], JSON.stringify(argv));
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("grom init reports an invalid host state path as an init failure and creates nothing", () => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-init-"));
+  try {
+    for (const hostStatePath of ["srv/grom/data", "-srv"]) {
+      const result = spawnSync(
+        process.execPath,
+        [cliPath, "init", "--directory", directory, `--host-state-path=${hostStatePath}`],
+        { encoding: "utf8" },
+      );
+      assert.equal(result.status, 1, hostStatePath);
+      assert.equal(result.stdout, "");
+      assert.match(
+        result.stderr,
+        /^Init failed: --host-state-path must be an absolute POSIX path/u,
+      );
+      assert.deepEqual(readdirSync(directory), []);
+    }
+    for (const hostStatePath of ["/srv/$HOME/data", "/srv/grom:ro/data", "/srv/my grom/data"]) {
+      const result = spawnSync(
+        process.execPath,
+        [cliPath, "init", "--directory", directory, "--host-state-path", hostStatePath],
+        { encoding: "utf8" },
+      );
+      assert.equal(result.status, 1, hostStatePath);
+      assert.equal(result.stdout, "");
+      assert.match(
+        result.stderr,
+        /^Init failed: --host-state-path must not contain whitespace, control characters, or any of /u,
+      );
+      assert.deepEqual(readdirSync(directory), []);
+    }
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

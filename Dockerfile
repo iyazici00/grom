@@ -30,6 +30,8 @@ COPY deploy ./deploy
 COPY docker ./docker
 COPY docs ./docs
 COPY .github/workflows/ci.yml ./.github/workflows/ci.yml
+COPY .github/workflows/release-images.yml ./.github/workflows/release-images.yml
+COPY LICENSE NOTICE ./
 COPY AGENTS.md CLAUDE.md CONSTITUTION.md biome.json .dockerignore ./
 COPY Dockerfile ./
 RUN npm test
@@ -47,6 +49,7 @@ WORKDIR /opt/grom
 COPY --from=production-deps /opt/grom/package.json /opt/grom/package-lock.json /opt/grom/.npmrc ./
 COPY --from=production-deps /opt/grom/node_modules ./node_modules
 COPY --from=runtime-payload /opt/grom/dist ./dist
+COPY LICENSE NOTICE ./
 COPY migrations ./migrations
 COPY schemas/context-manifest.v1.schema.json ./schemas/context-manifest.v1.schema.json
 COPY schemas/context-manifest.v4.schema.json ./schemas/context-manifest.v4.schema.json
