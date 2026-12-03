@@ -119,6 +119,10 @@ For full trust boundaries, threat assumptions, and container hardening guarantee
 
 `grom review-local <base> <head>` runs one real exact-head agentic review of `merge-base(base, head)..head` in a local Git checkout and prints the result in your terminal. It needs no GitHub App, webhook, or database: GROM itself makes no GitHub API request, supplies no GitHub credential, and posts no comment. The provider's hosted web search and fetch stay available to the model as in any GROM review, without GitHub authentication. Only committed revisions are reviewed; uncommitted changes are ignored. A local run has no pull request description, linked issue, or discussion, so the review declares intent as missing, and a conclusion that depends on that intent comes back as `INSUFFICIENT_EVIDENCE` rather than a guess.
 
+<p align="center">
+  <img src="docs/assets/review-local-demo.gif" alt="Recorded terminal session of grom review-local catching a documentation-vs-code field mismatch on exact head" width="880" />
+</p>
+
 ### Prerequisites
 
 - **Docker.** GROM starts the provider and offline compute containers through the Docker daemon.
