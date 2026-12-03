@@ -536,6 +536,18 @@ function gitEnvironment(home: string): NodeJS.ProcessEnv {
   };
 }
 
+// A local review is a filesystem-only operation: a partial clone would otherwise satisfy a missing
+// object by fetching from its promisor remote. Only the `file` transport stays allowed, which also
+// covers Git versions that predate GIT_NO_LAZY_FETCH.
+export function localGitEnvironment(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return {
+    ...base,
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_ALLOW_PROTOCOL: "file",
+    GIT_NO_LAZY_FETCH: "1",
+  };
+}
+
 async function fileDigest(path: string): Promise<string> {
   const hash = createHash("sha256");
   for await (const chunk of createReadStream(path)) hash.update(chunk as Buffer);
@@ -968,7 +980,7 @@ export async function createLocalGitReviewSource(input: {
           `+${input.baseSha}:refs/grom/base`,
           `+${input.headSha}:refs/grom/head`,
         ],
-        { env: gitEnvironment(root), signal },
+        { env: localGitEnvironment(gitEnvironment(root)), signal },
       );
       if (input.priorHeadSha === undefined) return;
       await git(
@@ -981,7 +993,7 @@ export async function createLocalGitReviewSource(input: {
           sourcePath,
           `+${input.priorHeadSha}:refs/grom/prior-head`,
         ],
-        { env: gitEnvironment(root), signal },
+        { env: localGitEnvironment(gitEnvironment(root)), signal },
       ).catch(() => "");
     },
   });

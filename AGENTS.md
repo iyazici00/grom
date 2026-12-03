@@ -1,6 +1,6 @@
 # GROM Repository Instructions
 
-GROM (GitHub Review & Operations Manager) is a self-hosted GitHub App for issue triage, specification, and code review. GitHub is the sole user interface. Review policy comes from the inspected repository's instructions and configuration, not from GROM's source code.
+GROM (GitHub Review & Operations Manager) is a self-hosted GitHub App for issue triage, specification, and code review. GitHub is the product interface; the only other entry is the operator-invoked `grom review-local` test-drive of a local checkout, in which GROM makes no GitHub API request. Review policy comes from the inspected repository's instructions and configuration, not from GROM's source code.
 
 The highest authority is `CONSTITUTION.md`. Any change violating a constitutional principle is rejected even if everything else passes.
 

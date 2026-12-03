@@ -19,6 +19,7 @@ import {
   createGitHubGitReviewSourceFactory,
   createGitHubGitSnapshotSourceFactory,
   createLocalGitReviewSource,
+  localGitEnvironment,
 } from "./git-review-source.js";
 import { GitHubInstallationTokenProvider } from "./github-app.js";
 import { createLogger } from "./logger.js";
@@ -326,6 +327,59 @@ process.exit(result.status ?? 99);
     assert.ok(!record.error.diagnostic.startsWith("remote: Enumerating"));
   } finally {
     process.env.PATH = originalPath;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("the local Git environment allows only the file transport and forbids lazy fetches", () => {
+  assert.deepEqual(
+    localGitEnvironment({ PATH: "/usr/bin", GIT_ALLOW_PROTOCOL: "https", GIT_NO_LAZY_FETCH: "0" }),
+    {
+      PATH: "/usr/bin",
+      GIT_TERMINAL_PROMPT: "0",
+      GIT_ALLOW_PROTOCOL: "file",
+      GIT_NO_LAZY_FETCH: "1",
+    },
+  );
+});
+
+test("a local source with a missing revision fails without contacting a promisor remote", async () => {
+  const root = mkdtempSync(join(tmpdir(), "grom-local-promisor-test-"));
+  const repository = join(root, "repository");
+  const marker = join(root, "remote-contacted");
+  const remoteHelper = join(root, "remote.sh");
+  mkdirSync(repository);
+  try {
+    git(repository, "init", "-b", "main");
+    git(repository, "config", "user.name", "GROM Test");
+    git(repository, "config", "user.email", "grom@example.invalid");
+    git(repository, "config", "commit.gpgsign", "false");
+    writeFileSync(join(repository, "file.txt"), "head\n");
+    git(repository, "add", "file.txt");
+    git(repository, "commit", "-m", "head");
+    const headSha = git(repository, "rev-parse", "HEAD");
+    writeFileSync(remoteHelper, `#!/bin/sh\ntouch "${marker}"\n`);
+    chmodSync(remoteHelper, 0o755);
+    git(repository, "config", "remote.origin.url", `ext::${remoteHelper}`);
+    git(repository, "config", "remote.origin.promisor", "true");
+    git(repository, "config", "remote.origin.partialclonefilter", "blob:none");
+    git(repository, "config", "extensions.partialClone", "origin");
+    git(repository, "config", "protocol.ext.allow", "always");
+    const failure = await createLocalGitReviewSource({
+      repositoryPath: repository,
+      baseSha: "1".repeat(40),
+      headSha,
+    }).then(
+      (source) => {
+        source.dispose();
+        return undefined;
+      },
+      (error: unknown) => error,
+    );
+    assert.ok(failure instanceof Error);
+    assert.match(failure.message, /^git fetch failed/u);
+    assert.equal(existsSync(marker), false);
+  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });

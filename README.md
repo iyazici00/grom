@@ -13,6 +13,7 @@
   </p>
 
   <p>
+    <a href="#5-minute-local-test-drive">Local Test-Drive</a> •
     <a href="#quick-start">Quick Start</a> •
     <a href="#why-grom">Why GROM</a> •
     <a href="#architecture">Architecture</a> •
@@ -100,7 +101,118 @@ flowchart LR
 
 For full trust boundaries, threat assumptions, and container hardening guarantees, see [`docs/architecture.md`](docs/architecture.md) and [`SECURITY.md`](SECURITY.md).
 
+## 5-Minute Local Test-Drive
+
+`grom review-local <base> <head>` runs one real exact-head agentic review of `merge-base(base, head)..head` in a local Git checkout and prints the result in your terminal. It needs no GitHub App, webhook, or database: GROM itself makes no GitHub API request, supplies no GitHub credential, and posts no comment. The provider's hosted web search and fetch stay available to the model as in any GROM review, without GitHub authentication. Only committed revisions are reviewed; uncommitted changes are ignored. A local run has no pull request description, linked issue, or discussion, so the review declares intent as missing, and a conclusion that depends on that intent comes back as `INSUFFICIENT_EVIDENCE` rather than a guess.
+
+### Prerequisites
+
+- **Docker.** GROM starts the provider and offline compute containers through the Docker daemon.
+- **A provider credential:** `OPENAI_API_KEY` (Codex) or `ANTHROPIC_API_KEY` (Claude). A Codex subscription `auth.json` works as an alternative.
+- **The images, present locally before the run.** Provider and compute containers start digest-pinned with `--pull never`: GROM resolves each image you name to its local image ID (`sha256:...`) and pulls an absent image only when you pass `--pull`.
+
+GHCR images exist from `0.17.0` on (see the note under [Quick Start](#quick-start)). The current release, `0.16.0`, has none and predates this command, so until `0.17.0` is published, and for any unreleased checkout, build the coordinator and the Codex provider image from a GROM checkout. The commands below use these `:dev` tags:
+
+```bash
+docker build -t grom:dev .
+docker build -t grom-codex:dev -f docker/codex.Dockerfile .
+```
+
+From `0.17.0` on, pull the release images instead and use `ghcr.io/onecraft-ai/grom:<version>` and `--image ghcr.io/onecraft-ai/grom-codex:<version>` wherever the commands below say `grom:dev` and `grom-codex:dev`:
+
+```bash
+docker pull ghcr.io/onecraft-ai/grom:<version>
+docker pull ghcr.io/onecraft-ai/grom-codex:<version>   # or pass --pull to review-local
+```
+
+The Claude provider image is never published. Build `grom-claude:0.16.0` locally from a GROM checkout with the reference `compose.claude.yaml` (see [step 2](#2-pull-the-pinned-images)) and pass `--image grom-claude:0.16.0`:
+
+```bash
+GROM_CLAUDE_CONTEXT="$PWD" \
+  docker compose -f deploy/reference/compose.claude.yaml --profile claude build claude-image
+```
+
+### Run from the Container (no Node.js on the host)
+
+```bash
+cd /path/to/your/repository
+state="$(mktemp -d)"   # isolated scratch state, visible to Docker at the same path
+docker_gid="$(docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+  --entrypoint stat grom:dev -c '%g' /var/run/docker.sock)"
+docker run --rm \
+  --user "$(id -u):$(id -g)" \
+  --group-add "$docker_gid" \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  -v "$PWD:/repo:ro" \
+  -v "$state:$state" \
+  -e GROM_HOST_STATE_PATH="$state" \
+  -e OPENAI_API_KEY \
+  grom:dev \
+  review-local main HEAD --repo-root /repo \
+  --image grom-codex:dev
+rm -rf "$state"
+```
+
+- `-v "$PWD:/repo:ro"`: your checkout is only read. GROM copies the two revisions into its own snapshot and never writes to the repository. `$PWD` must be a primary Git checkout: in a linked `git worktree`, `.git` is a file pointing to a Git directory outside `/repo`, which the container cannot see.
+- `-v "$state:$state"` with `GROM_HOST_STATE_PATH`: the coordinator starts sibling provider and compute containers through the Docker socket, and they bind-mount the snapshot by host path, so the scratch directory must have the same path on the host and in the container. Use an isolated directory, never the state directory of a running GROM instance. Everything the run creates there is removed when it ends.
+- `--user`: the snapshot and the read of your checkout happen as you. Git refuses to read a repository owned by another user.
+- `--group-add "$docker_gid"`: lets that user reach the Docker socket. The group is read from inside a container because that is where the coordinator opens the socket; on macOS (OrbStack, Docker Desktop) the host path is a link to a per-user socket, so `stat` on the host reports a different owner.
+- `-v /var/run/docker.sock:/var/run/docker.sock`: gives the container control of the host Docker daemon. This is the same trust the Compose deployment already requires.
+
+Claude with an API key: replace `-e OPENAI_API_KEY` with `-e ANTHROPIC_API_KEY` and use `--image grom-claude:0.16.0` (the image is built locally and never pulled).
+
+Codex with a ChatGPT subscription: replace `-e OPENAI_API_KEY` with the two lines below and add `--engine codex --credential subscription` after `review-local main HEAD`. Only `auth.json` is copied into the isolated state, and the copy is discarded after the run, so a token refresh Codex performs inside the container is not written back to your `auth.json`. A subscription may not offer the default review model: when the run fails with `The '<model>' model is not supported when using Codex with a ChatGPT account`, pass a model your plan lists, for example `--model gpt-6-sol`.
+
+```bash
+  -v "$HOME/.codex/auth.json:/codex/auth.json:ro" \
+  -e CODEX_HOME=/codex \
+```
+
+### Run from a Source Checkout
+
+With Node.js 24 on the host, from a GROM checkout:
+
+```bash
+npm ci && npm run build
+node dist/cli.js review-local <base> <head> --repo-root <path> --image grom-codex:dev
+```
+
+GROM invokes only a trusted Docker CLI at `/usr/local/bin/docker`: on Linux it must be a root-owned, non-writable regular file, and on macOS only the signed OrbStack entry is accepted. With any other setup (for example Docker Desktop on macOS), use the container run above.
+
+### Options, Exit Codes, and Output
+
+Flags accept `--flag value` and `--flag=value`, in any position relative to `<base>` and `<head>`. `<base>` and `<head>` are any Git revisions (branch, tag, `HEAD~1`, SHA) of the repository.
+
+| Flag | Default | Meaning |
+| :--- | :--- | :--- |
+| `--repo-root <path>` | current directory | Local Git repository to review |
+| `--engine codex\|claude` | from the environment | Provider. Without the flag (API-key mode only): Codex when only `OPENAI_API_KEY` is set, Claude when only `ANTHROPIC_API_KEY` is set, an error when neither or both are set |
+| `--credential api_key\|subscription\|gateway` | `api_key` | `api_key`: `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`. Codex `subscription`: `auth.json` in `$CODEX_HOME` or `~/.codex`. Claude `subscription`: the existing directory `GROM_CLAUDE_HOME`. Claude `gateway`: `ANTHROPIC_BASE_URL` plus `ANTHROPIC_AUTH_TOKEN` or `CLAUDE_CODE_OAUTH_TOKEN` (optional `GROM_CLAUDE_GATEWAY_CA`). Codex has no `gateway`. `subscription` and `gateway` require `--engine` |
+| `--model <id>` | `engine.providers.<provider>.models.review` | Model (built-in: `gpt-6.2-sol` / `claude-opus-5-5`) |
+| `--effort medium\|high\|xhigh` | `engine.providers.<provider>.effort.review` | Reasoning effort (built-in: `high`) |
+| `--config <path>` | built-in defaults | Instance configuration, the same YAML as `GROM_CONFIG_PATH` |
+| `--format markdown\|json` | `markdown` | Output format on stdout |
+| `--image <ref>` | `ghcr.io/onecraft-ai/grom-codex:<version>` / `grom-claude:<version>` | Provider image: tag, `<repo>@sha256:<digest>`, or `sha256:<image id>` |
+| `--compute-image <ref>` | the provider image | Offline image for repository tools |
+| `--pull` | off | Pull an image that is absent locally instead of failing |
+| `--repository <owner/name>` | `local/repository` | Label in the review identity; never triggers a GitHub request |
+
+Exit codes: `0` a review was produced, whatever its verdict; `1` technical failure (`review-local failed: <reason>` on stderr, nothing on stdout); `2` usage error (usage on stderr). Progress and diagnostics always go to stderr.
+
+- **Markdown** (default): the same Review body GROM posts on a pull request, then an `Inline findings` section with each inline comment under its `path:line`, then a `Local run` footer with the verdict, reason codes, revision and merge base, provider, model, effort, and credential mode, image IDs, the tool-call breakdown, duration, tokens, cost shown as unmeasured, and the declared missing pull request context.
+- **JSON** (`--format json`): exactly one JSON document on stdout with the keys `verdict`, `reasonCodes`, `repository`, `baseSha`, `headSha`, `mergeBaseSha`, `engine`, `usage`, `toolCalls`, `durationMs`, `passes`, `context`, `findings`, `suppressedFindings`, `inlineComments`, and `markdown` (the full Markdown text). Cost is not measured: `usage.costMicrounits` is `null` and `usage.costMeasured` is `false`. `findings` holds the findings that entered the verdict; `suppressedFindings` holds each quarantined one as `{ reason, finding }`, where `reason` is a policy-citation code or `rejected_candidate` for a finding whose typed location or evidence failed validation.
+
+### What to Expect
+
+- Each run executes exactly one review pass. When the configuration sets `review.passes` higher, the output says so instead of presenting one pass as a multi-pass result.
+- The repository's exact-base `.grom/grom.yaml` and instruction files (`AGENTS.md`, `CLAUDE.md`, `.grom/sources.md`) apply exactly as in production.
+- Time and token budgets come from the configuration (by default 30 minutes and 1,000,000 tokens).
+- The review consumes real provider usage on your key or subscription.
+- The verdict and findings are model output validated by the coordinator, not a CI gate.
+
 ## Quick Start
+
+To try a review on your own repository before installing the GitHub App, see [5-Minute Local Test-Drive](#5-minute-local-test-drive).
 
 > **Release images start with `0.17.0`.** From `0.17.0` on, each GitHub Release publishes the coordinator `ghcr.io/onecraft-ai/grom` and the Codex provider `ghcr.io/onecraft-ai/grom-codex` to GHCR and lists their pinned `sha256` digests in its notes. The current release, `0.16.0`, predates that workflow and has no GHCR images. Until `0.17.0` is published, and for any unreleased checkout, follow [Building from Source (or Pre-Release Checkout)](#building-from-source-or-pre-release-checkout) in place of steps 1 and 2.
 
@@ -186,7 +298,7 @@ docker compose run --rm --no-deps grom doctor
 
 ### 5. Evaluate Review Quality Locally
 
-From a GROM checkout with Node.js 24 (see [`CONTRIBUTING.md`](CONTRIBUTING.md)), verify deterministic source and context assembly first, or run full agentic reviews with digest-pinned stand images (`GROM_STAND_CODEX_IMAGE` / `GROM_STAND_CLAUDE_IMAGE` and `GROM_STAND_COMPUTE_IMAGE`):
+This is the maintainer stand for measuring review-quality changes against recorded or placeholder pull request context; to try a review on your own repository, use [`grom review-local`](#5-minute-local-test-drive) instead. From a GROM checkout with Node.js 24 (see [`CONTRIBUTING.md`](CONTRIBUTING.md)), verify deterministic source and context assembly first, or run full agentic reviews with digest-pinned stand images (`GROM_STAND_CODEX_IMAGE` / `GROM_STAND_CLAUDE_IMAGE` and `GROM_STAND_COMPUTE_IMAGE`):
 
 ```bash
 npm run stand -- <base-sha> <head-sha> --repo-root=/path/to/repo --stage=source
@@ -240,7 +352,7 @@ Control GROM directly from GitHub issue and PR comments (alongside automatic Git
 | [`docs/product/review-invariants.md`](docs/product/review-invariants.md) | Behavioral PR review contract |
 | [`docs/product/issue-flow.md`](docs/product/issue-flow.md) | Issue triage and specification workflow |
 | [`docs/product/request-lifecycle.md`](docs/product/request-lifecycle.md) | End-to-end webhook, queue, execution, and publication lifecycle |
-| [`docs/local-stand.md`](docs/local-stand.md) | Local agentic evaluation stand guide |
+| [`docs/local-stand.md`](docs/local-stand.md) | Maintainer evaluation stand and how it differs from `grom review-local` |
 | [`CHANGELOG.md`](CHANGELOG.md) | Release notes for `0.16.0` |
 
 ## Contributing & Governance

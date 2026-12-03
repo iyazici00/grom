@@ -109,6 +109,12 @@ function codexAppServerCommand(
     "permissions.grom-provider-control-plane.network.enabled=false",
     "--config",
     "agents.enabled=false",
+    // The control-plane workspace is an empty directory and GROM supplies the base instructions
+    // itself. With project-doc discovery left on, thread start reads AGENTS.md through Codex's
+    // filesystem sandbox helper, which needs user namespaces that Docker's default seccomp profile
+    // denies to this unprivileged container, so the thread never starts.
+    "--config",
+    "project_doc_max_bytes=0",
   ];
 }
 

@@ -25,9 +25,11 @@ import {
 import { FakeGitHubPublicationTransport } from "./publication.test-helper.js";
 import { QuotaAwareEngine } from "./quota-aware-engine.js";
 import {
+  evaluateValidatedReview,
   executeReviewDelivery,
   priorStatusRefusal,
   redactSecretCitationClaims,
+  ReviewWorkflowError,
   subjectEvidence,
 } from "./review-delivery.js";
 import {
@@ -38,6 +40,7 @@ import {
   planFixtureReviewDelivery,
 } from "./review-delivery.test-helper.js";
 import type { TrustedEvidenceObservation } from "./review-policy.js";
+import { validateReviewOutput } from "./review-validation.js";
 import type { PriorSubjectFinding, PriorSubjectPoint } from "./storage/repository.js";
 import { openCoordinatorRepository } from "./storage/sqlite-repository.js";
 import { readSupportBundle } from "./storage/operator-storage.js";
@@ -2770,4 +2773,158 @@ test("a fixed status matches observations by digest regardless of the model's so
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+// The pure evaluation receives a Review only through the public validator: a hand-built object is
+// not a trusted validated snapshot and would be rejected downstream.
+function evaluationFixture(
+  findings: (request: ReviewEngineRequest) => readonly Record<string, unknown>[],
+  conclusion: string,
+) {
+  const plan = planFixtureReviewDelivery({
+    runId: "run-evaluate-validated",
+    headSha: "b".repeat(40),
+    nowMs: 1_000,
+    promptContent: JSON.stringify({ task: "Review the exact fixture head." }),
+  });
+  const { request } = plan;
+  const outcome = validateReviewOutput({
+    rawOutput: { ...fixtureReviewOutput(request, findings(request)), conclusion },
+    request,
+    engine: { ...fixtureEngineIdentity, effort: "high" },
+    diff: plan.diff,
+    knownSecrets: [],
+  });
+  if (!outcome.ok) throw new Error(`fixture validation failed: ${JSON.stringify(outcome)}`);
+  const observation = (digestSeed: string): TrustedEvidenceObservation => ({
+    runId: request.runId,
+    headSha: request.headSha,
+    evidenceId: digestSeed,
+    provenanceClass: "repository_observation",
+    source: `repo:${request.headSha}:src/publisher.ts`,
+    contentDigest: digestJson({ evidence: digestSeed }),
+    support: "supports",
+    retrievedAtMs: 1,
+    verifierId: "grom-repository-tool-broker",
+    verifierVersion: "1",
+  });
+  return {
+    validatedReview: outcome.value,
+    policy: plan.policy,
+    installationId: request.installationId,
+    repositoryId: request.repository.id,
+    pullRequestNumber: request.pullRequestNumber,
+    runId: request.runId,
+    headSha: request.headSha,
+    knownSecrets: [],
+    instructions: [],
+    citedObservation: observation(fixtureEvidenceId),
+    uncitedObservation: observation("tool:uncited"),
+  };
+}
+
+test("evaluateValidatedReview yields the verdict of a validated review with no suppression", () => {
+  const { citedObservation, uncitedObservation, ...fixture } = evaluationFixture(
+    (request) => [fixtureReviewFinding(request, "Outbox row is written after the remote call")],
+    "CHANGES_REQUIRED",
+  );
+  const rejections: { count: number }[] = [];
+  const evaluated = evaluateValidatedReview({
+    ...fixture,
+    evidenceObservations: [citedObservation, uncitedObservation],
+    onPolicyCitationRejections: (result) => rejections.push(result),
+  });
+  assert.equal(evaluated.decision.verdict, "CHANGES_REQUIRED");
+  assert.deepEqual(evaluated.decision.reasonCodes, ["required_finding"]);
+  assert.equal(evaluated.effectiveExpectedConclusion, "CHANGES_REQUIRED");
+  assert.equal(evaluated.citedReview, fixture.validatedReview);
+  assert.deepEqual(evaluated.suppressedForPublication, []);
+  assert.deepEqual(evaluated.suppressedForStorage, []);
+  // Only observations a published carrier cites survive; the callback still reports zero.
+  assert.deepEqual(evaluated.evidenceObservations, [citedObservation]);
+  assert.deepEqual(rejections, [{ count: 0, codes: [] }]);
+});
+
+test("evaluateValidatedReview quarantines a policy finding without an admissible citation", () => {
+  const { citedObservation, ...fixture } = evaluationFixture(
+    (request) => [
+      fixtureReviewFinding(request, "Outbox row is written after the remote call"),
+      {
+        ...fixtureReviewFinding(request, "Instruction requires a changelog entry"),
+        severity: "low",
+        actionability: "suggested",
+        category: "policy",
+      },
+    ],
+    "CHANGES_REQUIRED",
+  );
+  const rejections: { count: number; codes: readonly { fingerprint: string; code: string }[] }[] =
+    [];
+  const evaluated = evaluateValidatedReview({
+    ...fixture,
+    evidenceObservations: [citedObservation],
+    onPolicyCitationRejections: (result) => rejections.push(result),
+  });
+  assert.deepEqual(
+    evaluated.citedReview.review.findings.map(({ title }) => title),
+    ["Outbox row is written after the remote call"],
+  );
+  assert.deepEqual(
+    evaluated.suppressedForPublication.map(({ candidate, reason }) => [candidate.title, reason]),
+    [["Instruction requires a changelog entry", "policy_citation_missing"]],
+  );
+  assert.deepEqual(
+    evaluated.suppressedForStorage.map(({ candidate, code }) => [candidate.title, code]),
+    [["Instruction requires a changelog entry", "policy_citation_missing"]],
+  );
+  assert.equal(rejections.length, 1);
+  assert.equal(rejections[0]?.count, 1);
+  assert.equal(rejections[0]?.codes[0]?.code, "policy_citation_missing");
+  assert.equal(evaluated.decision.verdict, "CHANGES_REQUIRED");
+  assert.equal(evaluated.effectiveExpectedConclusion, "CHANGES_REQUIRED");
+});
+
+test("evaluateValidatedReview downgrades incomplete material coverage without throwing", () => {
+  const {
+    citedObservation,
+    uncitedObservation: _unused,
+    ...fixture
+  } = evaluationFixture(
+    (request) => [fixtureReviewFinding(request, "Outbox row is written after the remote call")],
+    "CHANGES_REQUIRED",
+  );
+  const evaluated = evaluateValidatedReview({
+    ...fixture,
+    evidenceObservations: [citedObservation],
+    materialCoverageComplete: false,
+  });
+  assert.equal(evaluated.decision.verdict, "INSUFFICIENT_EVIDENCE");
+  assert.ok(evaluated.decision.reasonCodes.includes("material_coverage_incomplete"));
+  assert.equal(evaluated.effectiveExpectedConclusion, "CHANGES_REQUIRED");
+  const exhausted = evaluateValidatedReview({
+    ...fixture,
+    evidenceObservations: [citedObservation],
+    analysisCondition: "budget_exhausted",
+    runCondition: "complete",
+  });
+  assert.equal(exhausted.decision.verdict, "INSUFFICIENT_EVIDENCE");
+  assert.ok(exhausted.decision.reasonCodes.includes("run_degraded"));
+});
+
+test("evaluateValidatedReview runs without any repository store or engine result", () => {
+  // Only the validated Review and plain facts: no storage, no GitHub, no engine result object.
+  // Evidence this run never observed stays unverified rather than silently verified.
+  const {
+    citedObservation: _cited,
+    uncitedObservation: _uncited,
+    ...fixture
+  } = evaluationFixture(
+    (request) => [fixtureReviewFinding(request, "Outbox row is written after the remote call")],
+    "CHANGES_REQUIRED",
+  );
+  const evaluated = evaluateValidatedReview(fixture);
+  assert.equal(evaluated.decision.verdict, "CHANGES_REQUIRED");
+  assert.equal(evaluated.decision.findings[0]?.status, "unverified");
+  assert.deepEqual(evaluated.evidenceObservations, []);
+  assert.equal(new ReviewWorkflowError("invalid_model_output", "x").code, "invalid_model_output");
 });

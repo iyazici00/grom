@@ -17,6 +17,7 @@ import {
 import {
   addSourcesAdvisoryToGitHubReviewContext,
   buildGitHubReviewContext as buildGitHubReviewContextCore,
+  buildLocalReviewContext,
   enrichGitHubReviewContext,
   enrichGitHubReviewConversation,
   loadHumanReviewDiscussion,
@@ -2319,5 +2320,185 @@ test("a GraphQL error in an HTTP 200 response does not count as resolution", asy
       error instanceof Error &&
       (error as { code?: unknown }).code === "thread_resolve_refused" &&
       (error as { failed?: unknown }).failed === 1,
+  );
+});
+
+// Pins the GitHub path so the shared assembly with the local builder stays byte-identical.
+test("the GitHub review context manifest and prompt keep their exact bytes", async () => {
+  const context = await buildGitHubReviewContext({
+    api: new ContextApi(),
+    observed,
+    runId: "run-context",
+    policy: createFixtureReviewPolicy(),
+    retrievedAtMs: Date.parse("2026-08-01T20:00:00Z"),
+  });
+  assert.equal(
+    digestJson(context.contextManifest),
+    "sha256:3b7633be24a74e3ee7bfe79e22e1abcc62d31e3057a4df75f4ada724cf716cd3",
+  );
+  assert.equal(
+    digestJson(context.promptContent),
+    "sha256:15162281e37f14e2060587ed103ed9bf67f186e7fe06ab4f3168135b6b9d1685",
+  );
+  assert.equal("local_review_context" in JSON.parse(context.promptContent), false);
+});
+
+const localPolicyContent = "Every public function documents its failure modes.";
+const localPolicyDigest = `sha256:${createHash("sha256").update(localPolicyContent).digest("hex")}`;
+
+function localReviewContext() {
+  const policy = createFixtureReviewPolicy();
+  return buildLocalReviewContext({
+    repository: { id: "1", owner: "local", name: "repository" },
+    installationId: "1",
+    pullRequestNumber: 1,
+    title: `Local review of ${headSha}`,
+    baseRef: "main",
+    headRef: "HEAD",
+    baseSha,
+    headSha,
+    runId: "run-local",
+    policy,
+    environment: {
+      config: defaultGromConfig,
+      configurationDigest: policy.configurationHash,
+      instructionManifest: {
+        schema_version: "instruction-manifest.v2",
+        base_sha: baseSha,
+        entries: [
+          {
+            path: "AGENTS.md",
+            blob_sha: "d".repeat(40),
+            content_digest: localPolicyDigest,
+            content: localPolicyContent,
+            scope: "",
+          },
+        ],
+        omissions: [],
+        structural_conflicts: [],
+      },
+      instructionManifestDigest: digestJson({ entries: ["AGENTS.md"] }),
+      promptOverrides: {},
+      templateOverrides: {},
+      contextFiles: [],
+      sourcesAdvisory: "Prefer primary sources.",
+      contextOmissions: [
+        { subject: "docs/large.md", reason: "Instruction file exceeds the limit.", material: true },
+      ],
+    },
+    retrievedAtMs: Date.parse("2026-08-01T20:00:00Z"),
+    revision: revisionFor(new ContextApi()),
+  });
+}
+
+interface LocalManifest {
+  readonly target: { readonly body: string; readonly title: string; readonly number: number };
+  readonly intent: unknown;
+  readonly omissions: readonly unknown[];
+  readonly sources: readonly {
+    readonly id: string;
+    readonly kind: string;
+    readonly actor_id?: string;
+    readonly actor_login?: string;
+    readonly provenance: { readonly provider: string; readonly locator: string };
+  }[];
+  readonly selection: {
+    readonly pull_request_body_source_id: string | null;
+    readonly linked_issue_source_ids: readonly string[];
+    readonly base_instruction_source_ids: readonly string[];
+  };
+}
+
+test("a local review context declares the missing pull request intent and GitHub context", () => {
+  const context = localReviewContext();
+  const manifest = context.contextManifest as unknown as LocalManifest;
+  assert.deepEqual(manifest.intent, {
+    status: "missing",
+    reason: "Local CLI review has no GitHub pull request body or linked issue context.",
+  });
+  // Assembly omissions first, then environment omissions from enrichment.
+  assert.deepEqual(manifest.omissions, [
+    {
+      subject: "github_pull_request_context",
+      reason:
+        "Local CLI review ran without GitHub pull request metadata, linked issues, or conversation threads.",
+      material: false,
+    },
+    { subject: "docs/large.md", reason: "Instruction file exceeds the limit.", material: true },
+  ]);
+  assert.equal(manifest.target.body, "");
+  assert.equal(manifest.target.title, `Local review of ${headSha}`);
+  assert.equal(manifest.selection.pull_request_body_source_id, null);
+  assert.deepEqual(manifest.selection.linked_issue_source_ids, []);
+  assert.equal(
+    manifest.sources.some(({ kind }) => kind === "pull_request_body"),
+    false,
+  );
+  assert.deepEqual(
+    manifest.sources.filter(({ provenance }) => provenance.provider === "github"),
+    [],
+  );
+  assert.equal(
+    manifest.sources.some((source) => "actor_id" in source || "actor_login" in source),
+    false,
+  );
+  assert.equal(
+    manifest.sources.find(({ id }) => id === "source-pr")?.provenance.locator,
+    `local:local/repository@${headSha}`,
+  );
+  assert.equal(context.pullRequestAuthorLogin, null);
+  assert.equal(context.linkedIssueLabel, null);
+  assert.deepEqual(context.linkedIssueNumbers, []);
+  assert.deepEqual(context.mentionedIssues, []);
+  assert.deepEqual(context.obligationIds, []);
+  assert.doesNotMatch(context.promptContent, /github\.com/u);
+  assert.doesNotMatch(JSON.stringify(context.contextManifest), /github\.com/u);
+});
+
+test("a local review context carries exact-base instructions and the local prompt notice", () => {
+  const context = localReviewContext();
+  const manifest = context.contextManifest as unknown as LocalManifest;
+  assert.deepEqual(manifest.selection.base_instruction_source_ids, ["source-instruction-1"]);
+  assert.equal(
+    manifest.sources.find(({ id }) => id === "source-instruction-1")?.provenance.locator,
+    `AGENTS.md@${baseSha}`,
+  );
+  assert.deepEqual(context.openedDocuments, ["AGENTS.md", ".grom/sources.md"]);
+  const prompt = JSON.parse(context.promptContent) as Record<string, unknown>;
+  for (const key of [
+    "instruction",
+    "exact_output_identity",
+    "pull_request",
+    "linked_issues",
+    "change_inventory",
+    "authoritative_instructions",
+  ]) {
+    assert.ok(key in prompt, key);
+  }
+  assert.deepEqual(prompt.linked_issues, []);
+  assert.deepEqual(prompt.pull_request, {
+    title: `Local review of ${headSha}`,
+    body: "",
+    base_ref: "main",
+    head_ref: "HEAD",
+  });
+  assert.equal(prompt.sources_advisory, "Prefer primary sources.");
+  assert.equal(
+    prompt.local_review_context,
+    "This is a local command-line review of a Git revision range. No GitHub pull request, description, linked issue, or discussion exists for it; judge the change against the repository's exact-base instructions and the code itself, and report insufficient evidence where a conclusion would depend on the missing intent.",
+  );
+  assert.equal(
+    (prompt.exact_output_identity as { context_manifest_digest: string }).context_manifest_digest,
+    digestJson(context.contextManifest),
+  );
+});
+
+test("a local review context is a valid context-manifest.v4 with matching digests", () => {
+  const context = localReviewContext();
+  const validation = validateContextManifest({ request: requestFor(context), diff: context.diff });
+  assert.equal(validation.ok, true, JSON.stringify(validation));
+  assert.equal(
+    (context.contextManifest as { schema_version: string }).schema_version,
+    "context-manifest.v4",
   );
 });

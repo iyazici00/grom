@@ -34,6 +34,7 @@ import {
   evidenceObservationKey,
   observationUniquenessKey,
   type ResolvedReviewPolicy,
+  type ReviewDecision,
   type TrustedEvidenceObservation,
 } from "./review-policy.js";
 import type { ReviewPublicationMode, ReviewSuppressedFinding } from "./review-renderer.js";
@@ -49,6 +50,7 @@ import {
   type ReviewFindingV5,
   type ReviewPriorFindingStatusV5,
   secretFreeReviewOutput,
+  type StructurallyValidatedReview,
   type TrustedDiffIndex,
   validateContextManifest,
   validateReviewOutput,
@@ -449,13 +451,175 @@ export function subjectEvidence(
   };
 }
 
-class ReviewWorkflowError extends Error {
+export class ReviewWorkflowError extends Error {
   readonly code: string;
   constructor(code: string, diagnostic: string) {
     super(diagnostic);
     this.name = "ReviewWorkflowError";
     this.code = code;
   }
+}
+
+export interface EvaluateValidatedReviewInput {
+  readonly validatedReview: StructurallyValidatedReview;
+  readonly instructions: readonly {
+    readonly path: string;
+    readonly contentDigest: string;
+    readonly content: string;
+  }[];
+  readonly policy: ResolvedReviewPolicy;
+  readonly installationId: string;
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  readonly runId: string;
+  readonly headSha: string;
+  readonly analysisCondition?: "complete" | "budget_exhausted";
+  readonly runCondition?: "complete" | "degraded" | "budget_exhausted";
+  readonly materialCoverageComplete?: boolean;
+  readonly evidenceObservations?: readonly TrustedEvidenceObservation[];
+  readonly inheritedObservations?: readonly TrustedEvidenceObservation[];
+  readonly obligationIds?: readonly string[];
+  readonly knownSecrets: readonly string[];
+  readonly onPolicyCitationRejections?: (result: {
+    readonly count: number;
+    readonly codes: readonly { readonly fingerprint: string; readonly code: string }[];
+  }) => void;
+}
+
+export interface EvaluatedReview {
+  readonly citedReview: StructurallyValidatedReview;
+  readonly decision: ReviewDecision;
+  readonly suppressedForPublication: readonly ReviewSuppressedFinding[];
+  readonly suppressedForStorage: readonly SuppressedPolicyFinding[];
+  readonly evidenceObservations: readonly TrustedEvidenceObservation[];
+  readonly effectiveExpectedConclusion: string;
+}
+
+// Pure decision over an already validated Review: citation quarantine, cited observations, the
+// effective verdict, and the conclusion consistency check. It owns no storage or GitHub I/O so the
+// durable delivery and a local review reach the same verdict from the same validated output.
+export function evaluateValidatedReview(input: EvaluateValidatedReviewInput): EvaluatedReview {
+  const effectiveReview = input.validatedReview;
+  // Finding identity in quarantine and in the keep filter is the same candidate object from the
+  // validated snapshot: clones from review.findings do not match it.
+  const citationIndex = buildInstructionCitationIndex(input.instructions);
+  const citations = assessPolicyCitations({
+    findings: effectiveReview.findings.map(({ candidate }) => candidate),
+    index: citationIndex,
+  });
+  const inadmissible = new Map<ReviewFindingV5, PolicyCitationRejection>(
+    citations
+      .filter(({ admissible }) => !admissible)
+      .map(({ finding, code }) => [finding, code as PolicyCitationRejection]),
+  );
+  input.onPolicyCitationRejections?.({
+    count: inadmissible.size,
+    codes: [...inadmissible].map(([finding, code]) => ({
+      fingerprint: normalizedFindingFingerprint({
+        installationId: input.installationId,
+        repositoryId: input.repositoryId,
+        subjectNumber: input.pullRequestNumber,
+        finding,
+      }),
+      code,
+    })),
+  });
+  const citedReview =
+    inadmissible.size === 0
+      ? effectiveReview
+      : filterStructurallyValidatedReview(effectiveReview, (finding) => !inadmissible.has(finding));
+  const suppressedForPublication: ReviewSuppressedFinding[] = [
+    ...effectiveReview.findings.flatMap(({ candidate }) => {
+      const code = inadmissible.get(candidate);
+      return code === undefined ? [] : [{ candidate, reason: code }];
+    }),
+  ];
+  // A withdrawn citation does not survive publication without its evidence breakdown: the claim is
+  // cleared only if a credential was found in it, using the same check that scrubs a rejected pass's output.
+  const suppressedForStorage: readonly SuppressedPolicyFinding[] = suppressedForPublication.map(
+    ({ candidate, reason }) => ({
+      candidate,
+      code: reason,
+      evidence: redactSecretCitationClaims(
+        policyCitationEvidence(candidate, citationIndex),
+        input.knownSecrets,
+      ),
+    }),
+  );
+  const citedObservationKeys = new Set(
+    [
+      ...citedReview.review.findings,
+      ...citedReview.review.checks,
+      ...(citedReview.review.prior_finding_statuses ?? []),
+    ].flatMap((carrier) =>
+      (carrier.evidence ?? []).map(({ content_digest, exit_status }) =>
+        evidenceObservationKey(content_digest, exit_status),
+      ),
+    ),
+  );
+  const evidenceObservations = [
+    ...(input.evidenceObservations ?? []),
+    ...(input.inheritedObservations ?? []),
+  ].filter(({ contentDigest, exitStatus }) =>
+    citedObservationKeys.has(evidenceObservationKey(contentDigest, exitStatus)),
+  ) as readonly TrustedEvidenceObservation[];
+  const decision = computeReviewVerdict({
+    validatedReview: citedReview,
+    observations: evidenceObservations,
+    ...(input.inheritedObservations === undefined
+      ? {}
+      : { inheritedObservations: input.inheritedObservations }),
+    policy: input.policy,
+    facts: {
+      runId: input.runId,
+      headSha: input.headSha,
+      policyHash: input.policy.policyHash,
+      configurationHash: input.policy.configurationHash,
+      runCondition:
+        input.analysisCondition === "budget_exhausted"
+          ? "budget_exhausted"
+          : (input.runCondition ?? "complete"),
+      materialCoverageComplete: input.materialCoverageComplete ?? true,
+      ...(input.obligationIds === undefined ? {} : { obligationIds: input.obligationIds }),
+    },
+  });
+  // The validator checked the model's conclusion against the full set of findings. Citation
+  // quarantine is a coordinator correction, so the expectation is recomputed without quarantined
+  // findings and a working quarantine does not discard a finished Review.
+  const quarantinedOriginals = new Set(inadmissible.keys());
+  const effectiveExpectedConclusion = expectedReviewConclusion({
+    coverage: citedReview.review.coverage,
+    unverified_assumptions: citedReview.review.unverified_assumptions,
+    findings: input.validatedReview.findings
+      .map(({ candidate }) => candidate)
+      .filter((candidate) => !quarantinedOriginals.has(candidate)),
+  });
+  const coordinatorDowngrade =
+    decision.verdict === "INSUFFICIENT_EVIDENCE" &&
+    decision.reasonCodes.some(
+      (reason) =>
+        reason === "rejected_candidate" ||
+        reason === "material_coverage_incomplete" ||
+        reason === "run_degraded",
+    );
+  if (
+    decision.identity !== null &&
+    decision.verdict !== effectiveExpectedConclusion &&
+    !coordinatorDowngrade
+  ) {
+    throw new ReviewWorkflowError(
+      "invalid_model_output",
+      `expected conclusion ${effectiveExpectedConclusion} does not match effective verdict ${decision.verdict}; reasons: ${decision.reasonCodes.join(", ")}`,
+    );
+  }
+  return {
+    citedReview,
+    decision,
+    suppressedForPublication,
+    suppressedForStorage,
+    evidenceObservations,
+    effectiveExpectedConclusion,
+  };
 }
 
 export async function executeReviewDelivery(options: ExecuteReviewDeliveryOptions): Promise<{
@@ -863,129 +1027,52 @@ export async function executeReviewDelivery(options: ExecuteReviewDeliveryOption
       `review validation failed: ${JSON.stringify(validation)}`,
     );
   }
-  const effectiveReview = validation.value;
-  // Finding identity in quarantine and in the keep filter is the same candidate object from the
-  // validated snapshot: clones from review.findings do not match it.
-  const citationIndex = buildInstructionCitationIndex(options.instructions ?? []);
-  const citations = assessPolicyCitations({
-    findings: effectiveReview.findings.map(({ candidate }) => candidate),
-    index: citationIndex,
-  });
-  const inadmissible = new Map<ReviewFindingV5, PolicyCitationRejection>(
-    citations
-      .filter(({ admissible }) => !admissible)
-      .map(({ finding, code }) => [finding, code as PolicyCitationRejection]),
-  );
-  options.onPolicyCitationRejections?.({
-    count: inadmissible.size,
-    codes: [...inadmissible].map(([finding, code]) => ({
-      fingerprint: normalizedFindingFingerprint({
-        installationId: request.installationId,
-        repositoryId: request.repository.id,
-        subjectNumber: request.pullRequestNumber,
-        finding,
-      }),
-      code,
-    })),
-  });
-  const citedReview =
-    inadmissible.size === 0
-      ? effectiveReview
-      : filterStructurallyValidatedReview(effectiveReview, (finding) => !inadmissible.has(finding));
-  const suppressedForPublication: ReviewSuppressedFinding[] = [
-    ...effectiveReview.findings.flatMap(({ candidate }) => {
-      const code = inadmissible.get(candidate);
-      return code === undefined ? [] : [{ candidate, reason: code }];
-    }),
-  ];
-  // A withdrawn citation does not survive publication without its evidence breakdown: the claim is
-  // cleared only if a credential was found in it, using the same check that scrubs a rejected pass's output.
-  const suppressedForStorage: readonly SuppressedPolicyFinding[] = suppressedForPublication.map(
-    ({ candidate, reason }) => ({
-      candidate,
-      code: reason,
-      evidence: redactSecretCitationClaims(
-        policyCitationEvidence(candidate, citationIndex),
-        knownSecrets,
-      ),
-    }),
-  );
-  const citedObservationKeys = new Set(
-    [
-      ...citedReview.review.findings,
-      ...citedReview.review.checks,
-      ...(citedReview.review.prior_finding_statuses ?? []),
-    ].flatMap((carrier) =>
-      (carrier.evidence ?? []).map(({ content_digest, exit_status }) =>
-        evidenceObservationKey(content_digest, exit_status),
-      ),
-    ),
-  );
-  const evidenceObservations = [
-    ...(engineResult.evidenceObservations ?? []),
-    ...(options.inheritedObservations ?? []),
-  ].filter(({ contentDigest, exitStatus }) =>
-    citedObservationKeys.has(evidenceObservationKey(contentDigest, exitStatus)),
-  ) as readonly TrustedEvidenceObservation[];
-  const decision = computeReviewVerdict({
-    validatedReview: citedReview,
-    observations: evidenceObservations,
-    ...(options.inheritedObservations === undefined
-      ? {}
-      : { inheritedObservations: options.inheritedObservations }),
-    policy,
-    facts: {
+  let evaluated: EvaluatedReview;
+  try {
+    evaluated = evaluateValidatedReview({
+      validatedReview: validation.value,
+      instructions: options.instructions ?? [],
+      policy,
+      installationId: request.installationId,
+      repositoryId: request.repository.id,
+      pullRequestNumber: request.pullRequestNumber,
       runId,
       headSha: request.headSha,
-      policyHash: policy.policyHash,
-      configurationHash: policy.configurationHash,
-      runCondition:
-        engineResult.analysisCondition === "budget_exhausted"
-          ? "budget_exhausted"
-          : (options.runCondition ?? "complete"),
-      materialCoverageComplete: options.materialCoverageComplete ?? true,
+      ...(engineResult.analysisCondition === undefined
+        ? {}
+        : { analysisCondition: engineResult.analysisCondition }),
+      ...(options.runCondition === undefined ? {} : { runCondition: options.runCondition }),
+      ...(options.materialCoverageComplete === undefined
+        ? {}
+        : { materialCoverageComplete: options.materialCoverageComplete }),
+      ...(engineResult.evidenceObservations === undefined
+        ? {}
+        : { evidenceObservations: engineResult.evidenceObservations }),
+      ...(options.inheritedObservations === undefined
+        ? {}
+        : { inheritedObservations: options.inheritedObservations }),
       ...(options.obligationIds === undefined ? {} : { obligationIds: options.obligationIds }),
-    },
-  });
-  // The validator checked the model's conclusion against the full set of findings. Citation
-  // quarantine is a coordinator correction, so the expectation is recomputed without quarantined
-  // findings and a working quarantine does not discard a finished Review.
-  const quarantinedOriginals = new Set(inadmissible.keys());
-  const effectiveExpectedConclusion = expectedReviewConclusion({
-    coverage: citedReview.review.coverage,
-    unverified_assumptions: citedReview.review.unverified_assumptions,
-    findings: validation.value.findings
-      .map(({ candidate }) => candidate)
-      .filter((candidate) => !quarantinedOriginals.has(candidate)),
-  });
-  const coordinatorDowngrade =
-    decision.verdict === "INSUFFICIENT_EVIDENCE" &&
-    decision.reasonCodes.some(
-      (reason) =>
-        reason === "rejected_candidate" ||
-        reason === "material_coverage_incomplete" ||
-        reason === "run_degraded",
-    );
-  if (
-    decision.identity !== null &&
-    decision.verdict !== effectiveExpectedConclusion &&
-    !coordinatorDowngrade
-  ) {
-    repositoryStore.transitionRun({
-      eventId: `${runId}:effective-conclusion-mismatch`,
-      runId,
-      expectedState: "validating",
-      expectedVersion: inferenceResult.runVersion,
-      to: "failed",
-      reasonCode: "invalid_model_output",
-      observation: exactObservation(request),
-      atMs: now(),
+      knownSecrets,
+      ...(options.onPolicyCitationRejections === undefined
+        ? {}
+        : { onPolicyCitationRejections: options.onPolicyCitationRejections }),
     });
-    throw new ReviewWorkflowError(
-      "invalid_model_output",
-      `expected conclusion ${effectiveExpectedConclusion} does not match effective verdict ${decision.verdict}; reasons: ${decision.reasonCodes.join(", ")}`,
-    );
+  } catch (error) {
+    if (error instanceof ReviewWorkflowError) {
+      repositoryStore.transitionRun({
+        eventId: `${runId}:effective-conclusion-mismatch`,
+        runId,
+        expectedState: "validating",
+        expectedVersion: inferenceResult.runVersion,
+        to: "failed",
+        reasonCode: "invalid_model_output",
+        observation: exactObservation(request),
+        atMs: now(),
+      });
+    }
+    throw error;
   }
+  const { citedReview, decision, suppressedForPublication, suppressedForStorage } = evaluated;
   const observedDigests = new Set(
     [...(engineResult.evidenceObservations ?? []), ...(options.inheritedObservations ?? [])].map(
       ({ contentDigest }) => contentDigest,
