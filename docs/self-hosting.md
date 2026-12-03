@@ -2,7 +2,7 @@
 
 This guide walks through setting up GROM from the released container images to your first live GitHub pull request review. The host needs Docker only: no repository clone and no Node.js.
 
-> **Release images start with `0.17.0`.** From `0.17.0` on, each GitHub Release publishes the coordinator and Codex provider images to GHCR and lists their pinned `sha256` digests in its notes. The current release, `0.16.0`, predates that workflow and has no GHCR images. Until `0.17.0` is published, and for any unreleased checkout, build the images first as described in [Building from Source (or Pre-Release Checkout)](#building-from-source-or-pre-release-checkout) and use `grom:local` wherever this guide names `ghcr.io/onecraft-ai/grom@sha256:<digest>`.
+> **Release images start with `0.17.0`.** `0.17.0` is the first release published to GHCR: each GitHub Release from `0.17.0` on publishes the coordinator and Codex provider images and lists their pinned `sha256` digests in its notes. `0.16.0` predates that workflow and has no GHCR images. For an unreleased checkout, or a version whose GitHub Release is not published yet, build the images first as described in [Building from Source (or Pre-Release Checkout)](#building-from-source-or-pre-release-checkout) and use `grom:local` wherever this guide names `ghcr.io/onecraft-ai/grom@sha256:<digest>`.
 
 ## Prerequisites
 
@@ -34,7 +34,7 @@ Whichever path you take, the App ends up with these permissions and events (the 
 
 ### Recommended: Register the App from a Manifest
 
-`init --github-app` first scaffolds the instance directory exactly like plain `init` (step 2), then registers the App. Run it from the released coordinator image (see the note at the top for `0.16.0` and unreleased checkouts). The browser runs outside the container, so publish the callback port on the host's loopback (`-p 127.0.0.1:8788:8788`), let the server bind all interfaces inside the container (`--bind-host 0.0.0.0`), and keep the browser-facing port with `--public-port`:
+`init --github-app` first scaffolds the instance directory exactly like plain `init` (step 2), then registers the App. Run it from the released coordinator image (see the note at the top for unreleased checkouts). The browser runs outside the container, so publish the callback port on the host's loopback (`-p 127.0.0.1:8788:8788`), let the server bind all interfaces inside the container (`--bind-host 0.0.0.0`), and keep the browser-facing port with `--public-port`:
 
 ```sh
 sudo install -d -o "$(id -u)" -g "$(id -g)" /srv/grom
@@ -145,14 +145,14 @@ GROM does not distribute a Claude provider image: `docker/claude.Dockerfile` ins
 cd /srv/grom
 GROM_CLAUDE_CONTEXT=https://github.com/onecraft-ai/grom.git#<40-char-sha> \
   docker compose -f compose.claude.yaml --profile claude build claude-image
-docker image inspect --format '{{.Id}}' grom-claude:0.16.0
+docker image inspect --format '{{.Id}}' grom-claude:0.17.0
 ```
 
-The build tags `grom-claude:0.16.0`; pin the printed `sha256:...` image ID in `GROM_CLAUDE_IMAGE`. The Claude image also executes compute runs when Claude is selected.
+The build tags `grom-claude:0.17.0`; pin the printed `sha256:...` image ID in `GROM_CLAUDE_IMAGE`. The Claude image also executes compute runs when Claude is selected.
 
 ### Building from Source (or Pre-Release Checkout)
 
-Until `0.17.0` is published, and for forks, air-gapped hosts, or any unreleased commit, build every image from a GROM checkout instead (Docker and Git only; the Dockerfiles are multi-stage):
+For forks, air-gapped hosts, any unreleased commit, or a version whose GitHub Release is not published yet, build every image from a GROM checkout instead (Docker and Git only; the Dockerfiles are multi-stage):
 
 ```sh
 git clone https://github.com/onecraft-ai/grom.git
@@ -165,7 +165,7 @@ docker build -t grom:local .
 docker build -f docker/codex.Dockerfile -t grom-codex:local .
 
 # 3. Claude provider image (if using Claude)
-docker build -f docker/claude.Dockerfile -t grom-claude:0.16.0 .
+docker build -f docker/claude.Dockerfile -t grom-claude:0.17.0 .
 ```
 
 Run `init` from the local coordinator image (add the `--github-app` options and `-p 127.0.0.1:8788:8788` from step 1 to register the App the same way) and set `GROM_IMAGE=grom:local` in `.env`:
@@ -195,7 +195,7 @@ Use the full `sha256:...` value (or `<repo>@sha256:...`) for `GROM_CODEX_IMAGE` 
 - `OPENAI_API_KEY` for Codex and, once Claude is enabled, `ANTHROPIC_API_KEY` (the generated `config/grom.yaml` sets `credential: api_key` for both providers). Keep `.env` at mode `0600` and never commit it; the provider bills API-key usage per token.
 - `GROM_IMAGE=ghcr.io/onecraft-ai/grom@sha256:...` from the Release notes, or `grom:local` when built from source (required: the generated `compose.yaml` has no default image and refuses to start while it is empty)
 - `GROM_CODEX_IMAGE=ghcr.io/onecraft-ai/grom-codex@sha256:...` (a digest reference; tags are rejected. Comment out the Codex variables if running Claude-only)
-- `GROM_CLAUDE_IMAGE=sha256:...`, the local image ID of `grom-claude:0.16.0` (optional; leave commented if running Codex-only)
+- `GROM_CLAUDE_IMAGE=sha256:...`, the local image ID of `grom-claude:0.17.0` (optional; leave commented if running Codex-only)
 - `GROM_CODEX_HOME` / `GROM_CLAUDE_HOME` only for a provider switched to `credential: subscription`, or `ANTHROPIC_BASE_URL` plus `ANTHROPIC_AUTH_TOKEN` for Claude `credential: gateway`
 
 `config/repositories.json` lists the repositories GROM serves: 1–100 repositories of one App installation (one instance serves exactly one installation). Generate it from the App's actual installation with `grom discover-repos`, run from the coordinator image once `GROM_GITHUB_APP_ID` is set in `.env` and the key is in `secrets/github-app.pem`:

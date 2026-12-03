@@ -13,7 +13,7 @@ Use a dedicated host root (for example `/srv/grom`):
 ## Setup & Verification
 
 1. Copy this directory to `/srv/grom`, create `config`, `secrets`, `state/backups`, and `state/logs` (plus `state/codex-home` / `state/claude-home` only for providers using `credential: subscription`).
-2. Pull the pinned release images. Starting with `v0.17.0`, the GitHub Release notes of each version list the digest of each published image (for `0.16.0` or an unreleased checkout, [build the images from source](../../docs/self-hosting.md#building-from-source-or-pre-release-checkout) instead); pull both explicitly, because the coordinator starts provider containers with `--pull never` and only uses images that are already present locally:
+2. Pull the pinned release images. Starting with `v0.17.0`, the first release published to GHCR, the GitHub Release notes of each version list the digest of each published image (for an unreleased checkout, or a version whose GitHub Release is not published yet, [build the images from source](../../docs/self-hosting.md#building-from-source-or-pre-release-checkout) instead); pull both explicitly, because the coordinator starts provider containers with `--pull never` and only uses images that are already present locally:
 
    ```sh
    docker pull ghcr.io/onecraft-ai/grom@sha256:<digest>
@@ -26,7 +26,7 @@ Use a dedicated host root (for example `/srv/grom`):
    ```sh
    GROM_CLAUDE_CONTEXT=https://github.com/onecraft-ai/grom.git#<40-char-sha> \
      docker compose -f compose.claude.yaml --profile claude build claude-image
-   docker image inspect --format '{{.Id}}' grom-claude:0.16.0
+   docker image inspect --format '{{.Id}}' grom-claude:0.17.0
    ```
 5. Copy `grom.example.yaml` to `config/grom.yaml` and `repositories.example.json` to `config/repositories.json` (replace the `REPLACE` placeholders with your real numeric `installationId` and `repositoryId`). The example enables both providers: without a locally built Claude image, set `engine.providers.claude.enabled: false` in `config/grom.yaml`. Place the GitHub App private key and webhook secret at the paths declared in `.env`.
 6. Validate and start:
