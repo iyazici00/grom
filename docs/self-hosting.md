@@ -13,29 +13,86 @@ This guide walks through setting up GROM from the released container images to y
 
 ## 1. Create the GitHub App
 
+GROM acts on GitHub as a private GitHub App. The recommended path lets `grom init --github-app` register the App through GitHub's [App Manifest flow](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest), so you confirm one page on GitHub instead of filling the App form by hand. Creating the App manually remains a supported alternative.
+
+Whichever path you take, the App ends up with these permissions and events (the manifest sets them for you):
+
+- **Repository permissions:**
+  - **Issues:** Read & write
+  - **Pull requests:** Read & write
+  - **Checks:** Read & write
+  - **Contents:** Read & write *(required by GitHub exclusively so GROM can resolve its own inline review threads via `resolveReviewThread`; analysis tokens stay `contents: read`)*
+  - **Metadata:** Read-only
+  - *(Optional)* **Organization Projects:** Read & write (only if using ProjectV2 `Size` recommendations). The manifest does not request it; add it in the App settings if you need it.
+- **Subscribe to events:**
+  - `Issues`
+  - `Issue comment`
+  - `Pull request`
+  - `Sub-issues`
+  - `Issue dependencies`
+  - *(Do NOT subscribe to `Push` — new PR commits arrive via `pull_request.synchronize`.)*
+
+### Recommended: Register the App from a Manifest
+
+`init --github-app` first scaffolds the instance directory exactly like plain `init` (step 2), then registers the App. Run it from the released coordinator image (see the note at the top for `0.16.0` and unreleased checkouts). The browser runs outside the container, so publish the callback port on the host's loopback (`-p 127.0.0.1:8788:8788`), let the server bind all interfaces inside the container (`--bind-host 0.0.0.0`), and keep the browser-facing port with `--public-port`:
+
+```sh
+sudo install -d -o "$(id -u)" -g "$(id -g)" /srv/grom
+docker run --rm --user "$(id -u):$(id -g)" \
+  -p 127.0.0.1:8788:8788 \
+  -v /srv/grom:/out \
+  ghcr.io/onecraft-ai/grom@sha256:<digest> \
+  init --directory /out --host-state-path /srv/grom/data \
+  --github-app --bind-host 0.0.0.0 --port 8788 --public-port 8788 \
+  --webhook-url https://your-domain.example/webhooks/github
+```
+
+On a host with Node.js 24 and a built GROM checkout (`node dist/cli.js` in place of `grom`), no port options are needed: the server binds `127.0.0.1` on an ephemeral port.
+
+```sh
+grom init --directory ./grom-instance --github-app --webhook-url https://grom.example.com/webhooks/github
+```
+
+1. GROM prints a start URL `http://127.0.0.1:<port>/start/<token>` to stderr. Open it in a browser signed in to GitHub. The link is scoped to this run rather than to one request: reloading it or going back to it before you confirm on GitHub keeps working, and it stops working once the single-use `state` callback completes or the listener closes (success, failure, `--timeout-ms`, or an interrupt). If that browser runs on another machine than the Docker host, forward the port first, for example `ssh -L 8788:127.0.0.1:8788 <docker-host>`; if the local end of the tunnel uses a different port, pass that port as `--public-port`.
+2. GitHub shows the App it is about to create. GitHub App names are globally unique: if the default `grom-reviewer` is taken, edit the name on this page (or pass `--name`). After you confirm, GitHub redirects back to `http://127.0.0.1:<port>/callback`, GROM exchanges the temporary code for the App credentials, and exits.
+3. Install the App: open `<htmlUrl>/installations/new` (the App's **Install App** page) and select the account or organization and the repositories GROM should serve.
+
+The command writes `secrets/github-app.pem` and `secrets/github-webhook-secret` (mode `0600`) and creates `.env` (mode `0600`) from `.env.example` with `GROM_GITHUB_APP_ID` filled in. An existing `.env` is left untouched; the command then tells you to set `GROM_GITHUB_APP_ID` there yourself. Stdout receives one JSON line without secrets: `{ directory, appId, slug, htmlUrl, webhookConfigured, secretFiles, envFile, nextSteps }`.
+
+`--webhook-url` is the public URL of the instance's `/webhooks/github` endpoint. Without it, the App is created with an inactive placeholder webhook (`webhookConfigured: false`): once the reverse proxy is in place, set the webhook URL and activate the webhook in the App settings.
+
+The command is non-destructive. It refuses to start if `secrets/github-app.pem` or `secrets/github-webhook-secret` already exists, or if the instance directory, `secrets/`, or `.env` is a symlink; there is no `--force`. The instance directory and `secrets/` are checked again right before each file is written, every file is created exclusively with mode `0600`, and a write that fails midway removes the files this run created or names the partial file it could not remove. Only a client that knows the start token of this run gets the manifest form, the callback `state` is accepted once, requests whose `Host` is anything other than `127.0.0.1:<public-port>` (plain `127.0.0.1` for port `80`, as browsers send it) are rejected, and secrets never appear on stdout or stderr. GitHub requires the whole flow to finish within one hour; GROM gives up earlier, after `--timeout-ms`.
+
+| Option | Default | Meaning |
+| :--- | :--- | :--- |
+| `--host-state-path <host-path>` | `<directory>/data` | Host path of `data/`, as for plain `init` (step 2) |
+| `--org <slug>` | personal account | Register the App under this organization |
+| `--name <app-name>` | `grom-reviewer` | App name; also editable on the GitHub confirmation page |
+| `--url <homepage-url>` | `https://github.com/onecraft-ai/grom` | App homepage URL |
+| `--webhook-url <https-url>` | inactive placeholder | Public URL of the instance's `/webhooks/github` endpoint |
+| `--bind-host 127.0.0.1\|0.0.0.0` | `127.0.0.1` | Interface of the temporary callback server; use `0.0.0.0` only inside a container |
+| `--port <1..65535>` | ephemeral | Port the callback server binds |
+| `--public-port <1..65535>` | the bound port | Port the browser uses on `127.0.0.1` |
+| `--timeout-ms <ms>` | `600000` (ten minutes) | How long GROM waits for the flow to complete |
+
+Exit codes: `0` success, `1` runtime failure, `2` usage error.
+
+### Alternative: Create the App Manually
+
 In your GitHub organization or personal account settings (**Developer settings → GitHub Apps → New GitHub App**):
 
 1. **Webhook URL:** `https://your-domain.example/webhooks/github`
 2. **Webhook secret:** Generate a strong random secret (`openssl rand -hex 32`).
-3. **Repository permissions:**
-   - **Issues:** Read & write
-   - **Pull requests:** Read & write
-   - **Checks:** Read & write
-   - **Contents:** Read & write *(required by GitHub exclusively so GROM can resolve its own inline review threads via `resolveReviewThread`; analysis tokens stay `contents: read`)*
-   - **Metadata:** Read-only
-   - *(Optional)* **Organization Projects:** Read & write (only if using ProjectV2 `Size` recommendations)
-4. **Subscribe to events:**
-   - `Issues`
-   - `Issue comment`
-   - `Pull request`
-   - `Sub-issues`
-   - `Issue dependencies`
-   - *(Do NOT subscribe to `Push` — new PR commits arrive via `pull_request.synchronize`.)*
-5. Generate and download the **Private Key (`.pem`)**, note the **App ID**, install the App on your target repositories, and note the **Installation ID** and numeric **Repository ID**(s).
+3. Set the repository permissions and events listed above, and keep the App private.
+4. Generate and download the **Private Key (`.pem`)**, note the **App ID**, and install the App on your target repositories. `grom discover-repos` (step 4) looks up the installation and repository IDs for you.
+
+Then run plain `init` as described in step 2 and place the key and the webhook secret in `secrets/`.
 
 ## 2. Initialize the Deployment Directory
 
-Create the instance directory owned by the operating user, then run `init` from the released coordinator image with that directory mounted at `/out` (or copy [`deploy/reference/`](../deploy/reference/README.md) from the repository instead). Copy the pinned reference `ghcr.io/onecraft-ai/grom@sha256:<digest>` from the notes of the [GitHub Release](https://github.com/onecraft-ai/grom/releases); the same image is also tagged `ghcr.io/onecraft-ai/grom:<version>` (for example `:0.17.0` for release `v0.17.0`), but only the digest is immutable:
+If you registered the App with `--github-app` in step 1, `init` has already scaffolded the directory, written both secret files, and created `.env`: skip the `init` command and the secret placement below and only apply the permissions (the `.env` line keeps the `.env` it created). Plain `init` never overwrites existing files, so running it again is harmless.
+
+Otherwise, create the instance directory owned by the operating user, then run `init` from the released coordinator image with that directory mounted at `/out` (or copy [`deploy/reference/`](../deploy/reference/README.md) from the repository instead). Copy the pinned reference `ghcr.io/onecraft-ai/grom@sha256:<digest>` from the notes of the [GitHub Release](https://github.com/onecraft-ai/grom/releases); the same image is also tagged `ghcr.io/onecraft-ai/grom:<version>` (for example `:0.17.0` for release `v0.17.0`), but only the digest is immutable:
 
 ```sh
 sudo install -d -o "$(id -u)" -g "$(id -g)" /srv/grom
@@ -53,14 +110,14 @@ Set strict host permissions so only the coordinator user owns secrets and state:
 
 ```sh
 cd /srv/grom
-cp .env.example .env
+[ -e .env ] || cp .env.example .env   # keeps the .env created by --github-app
 chmod 0700 config secrets data data/codex-home data/claude-home data/backups data/logs
 chmod 0600 .env config/repositories.json
 ```
 
 `data/codex-home` and `data/claude-home` stay empty unless a provider uses `credential: subscription`.
 
-Place your GitHub App `.pem` key at `./secrets/github-app.pem` and webhook secret at `./secrets/github-webhook-secret` with mode `0600`.
+For a manually created App, place its `.pem` key at `./secrets/github-app.pem` and the webhook secret at `./secrets/github-webhook-secret` with mode `0600`.
 
 > **Important:** `GROM_HOST_STATE_PATH` must be identical inside and outside the coordinator container (e.g. `/srv/grom/data:/srv/grom/data` or `/srv/grom/state:/srv/grom/state`), because the coordinator mounts snapshots and auth directories into sibling Docker containers using host paths.
 
@@ -111,7 +168,7 @@ docker build -f docker/codex.Dockerfile -t grom-codex:local .
 docker build -f docker/claude.Dockerfile -t grom-claude:0.16.0 .
 ```
 
-Run `init` from the local coordinator image and set `GROM_IMAGE=grom:local` in `.env`:
+Run `init` from the local coordinator image (add the `--github-app` options and `-p 127.0.0.1:8788:8788` from step 1 to register the App the same way) and set `GROM_IMAGE=grom:local` in `.env`:
 
 ```sh
 sudo install -d -o "$(id -u)" -g "$(id -g)" /srv/grom
@@ -134,14 +191,35 @@ Use the full `sha256:...` value (or `<repo>@sha256:...`) for `GROM_CODEX_IMAGE` 
 `init` already filled `GROM_HOST_STATE_PATH`, `GROM_DATABASE_PATH`, and `GROM_LOG_DIRECTORY` from `--host-state-path`. In `.env`, fill:
 - `GROM_UID=$(id -u)`, `GROM_GID=$(id -g)`
 - `DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)` (Linux)
-- `GROM_GITHUB_APP_ID`
+- `GROM_GITHUB_APP_ID` (already filled when `init --github-app` created `.env`)
 - `OPENAI_API_KEY` for Codex and, once Claude is enabled, `ANTHROPIC_API_KEY` (the generated `config/grom.yaml` sets `credential: api_key` for both providers). Keep `.env` at mode `0600` and never commit it; the provider bills API-key usage per token.
 - `GROM_IMAGE=ghcr.io/onecraft-ai/grom@sha256:...` from the Release notes, or `grom:local` when built from source (required: the generated `compose.yaml` has no default image and refuses to start while it is empty)
 - `GROM_CODEX_IMAGE=ghcr.io/onecraft-ai/grom-codex@sha256:...` (a digest reference; tags are rejected. Comment out the Codex variables if running Claude-only)
 - `GROM_CLAUDE_IMAGE=sha256:...`, the local image ID of `grom-claude:0.16.0` (optional; leave commented if running Codex-only)
 - `GROM_CODEX_HOME` / `GROM_CLAUDE_HOME` only for a provider switched to `credential: subscription`, or `ANTHROPIC_BASE_URL` plus `ANTHROPIC_AUTH_TOKEN` for Claude `credential: gateway`
 
-In `config/repositories.json`, register 1–100 repositories:
+`config/repositories.json` lists the repositories GROM serves: 1–100 repositories of one App installation (one instance serves exactly one installation). Generate it from the App's actual installation with `grom discover-repos`, run from the coordinator image once `GROM_GITHUB_APP_ID` is set in `.env` and the key is in `secrets/github-app.pem`:
+
+```sh
+docker run --rm --user "$(id -u):$(id -g)" \
+  -v /srv/grom:/out \
+  ghcr.io/onecraft-ai/grom@sha256:<digest> \
+  discover-repos --directory /out --output /out/config/repositories.json --force
+```
+
+From a built GROM checkout the same command is:
+
+```sh
+grom discover-repos --directory ./grom-instance --output ./grom-instance/config/repositories.json --force
+```
+
+`discover-repos` needs only the App ID and the App private key. With `--directory <dir>` it reads them from `<dir>/.env`, in Compose `.env` syntax (single- or double-quoted values and `#` comments, including `VALUE # comment`), and `<dir>/secrets/github-app.pem` (the Compose path `/run/secrets/github-app.pem` in `.env` is mapped to `<dir>/secrets/github-app.pem`); `--app-id <id>` and `--private-key-path <path>` set them explicitly, and without either it falls back to `GROM_GITHUB_APP_ID` and `GROM_GITHUB_APP_PRIVATE_KEY_PATH` in the environment. The key must be a regular file with mode `0600`, not a symlink.
+
+It lists the App's installations and uses the only one. With several installations it fails and lists `installationId (account)` pairs: pass `--installation-id <id>` to choose one. With none it tells you to install the App first. Only `User` and `Organization` installations are supported; an enterprise installation is refused before any token is requested. It then lists the repositories that installation can access, using an installation token restricted to `metadata: read`, and refuses to use a token GitHub issued with any other permission. `--repo <owner/name>` (repeatable or comma-separated) narrows the result; an installation with access to more than 100 repositories needs it.
+
+Without `--output`, the formatted registry JSON goes to stdout. `--output <file>` writes it with mode `0600` and refuses to overwrite an existing file unless `--force` is given; the scaffolded `config/repositories.json` is a placeholder, so the first run needs `--force`. `--force` replaces the file atomically: the complete registry is written to a temporary file next to it and renamed over it, so a failed write leaves the previous registry intact. A symlink target or a symlinked parent directory is always refused. Any GitHub API or pagination failure, including a `Link` header that cannot be parsed, aborts without partial output, and the result always passes the same validation the coordinator applies at start. Exit codes: `0` success, `1` runtime failure, `2` usage error.
+
+To write the file by hand instead, use this format:
 
 ```json
 {

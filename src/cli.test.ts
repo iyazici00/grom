@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -24,6 +24,10 @@ test("grom --help prints the stable CLI header", () => {
   assert.match(result.stdout, /grom serve/);
   assert.match(result.stdout, /grom init --directory/);
   assert.match(result.stdout, /grom review-local <base> <head> \[--repo-root <path>\]/);
+  assert.match(result.stdout, /^ {2}grom init --directory <path> --github-app /mu);
+  assert.match(result.stdout, /^ {2}grom discover-repos /mu);
+  assert.match(result.stdout, /--webhook-url <https-url>/u);
+  assert.match(result.stdout, /--installation-id <id>/u);
   assert.match(result.stdout, /-h, --help\s+Show help/);
   assert.match(result.stdout, /-v, --version\s+Show version/);
   assert.equal(result.stderr, "");
@@ -177,6 +181,162 @@ test("grom init reports an invalid host state path as an init failure and create
       );
       assert.deepEqual(readdirSync(directory), []);
     }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("grom init --help prints both init forms on stdout and touches nothing", () => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-init-help-"));
+  try {
+    for (const argv of [
+      ["--help"],
+      ["-h"],
+      ["--directory", directory, "--help"],
+      ["--directory", directory, "--github-app", "-h"],
+    ]) {
+      const result = spawnSync(process.execPath, [cliPath, "init", ...argv], {
+        encoding: "utf8",
+        cwd: directory,
+        env: { PATH: process.env.PATH },
+      });
+      assert.equal(result.status, 0, `${argv.join(" ")}: ${result.stderr}`);
+      assert.equal(result.stderr, "", argv.join(" "));
+      assert.ok(result.stdout.startsWith(initUsage), argv.join(" "));
+      assert.match(result.stdout, /^Usage: grom init --directory <path> --github-app/mu);
+      assert.deepEqual(readdirSync(directory), [], argv.join(" "));
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("grom init rejects manifest-only flags without --github-app as a plain usage error", () => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-init-"));
+  try {
+    for (const argv of [
+      ["--directory", directory, "--org", "octo-org"],
+      ["--directory", directory, "--port", "8080"],
+      ["--directory", directory, "--webhook-url", "https://grom.example.com/webhook"],
+      ["--directory", directory, "--github-app=true"],
+    ]) {
+      const result = spawnSync(process.execPath, [cliPath, "init", ...argv], {
+        encoding: "utf8",
+        cwd: directory,
+      });
+      assert.equal(result.status, 2, `${JSON.stringify(argv)}: ${result.stderr}`);
+      assert.equal(result.stdout, "", JSON.stringify(argv));
+      assert.equal(result.stderr, initUsage, JSON.stringify(argv));
+      assert.deepEqual(readdirSync(directory), [], JSON.stringify(argv));
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("grom init --github-app rejects malformed arguments with its usage and creates nothing", () => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-init-github-app-"));
+  try {
+    for (const argv of [
+      ["--github-app"],
+      ["--github-app", "--org", "octo-org"],
+      ["--github-app", "--directory", directory, "--unknown", "value"],
+      ["--github-app", "--directory", directory, "--port", "not-a-port"],
+      ["--github-app", "--directory", directory, "--port", "70000"],
+      ["--github-app", "--directory", directory, "--webhook-url", "http://grom.example.com/hook"],
+      ["--github-app", "--directory", directory, "--force"],
+    ]) {
+      const result = spawnSync(process.execPath, [cliPath, "init", ...argv], {
+        encoding: "utf8",
+        cwd: directory,
+        env: { PATH: process.env.PATH },
+      });
+      assert.equal(result.status, 2, `${JSON.stringify(argv)}: ${result.stderr}`);
+      assert.equal(result.stdout, "", JSON.stringify(argv));
+      assert.match(
+        result.stderr,
+        /^Usage: grom init --directory <path> --github-app/u,
+        JSON.stringify(argv),
+      );
+      assert.deepEqual(readdirSync(directory), [], JSON.stringify(argv));
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("grom init --github-app refuses to overwrite an existing App private key", () => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-init-github-app-"));
+  try {
+    const keyPath = join(directory, "secrets", "github-app.pem");
+    mkdirSync(join(directory, "secrets"));
+    writeFileSync(keyPath, "existing key placeholder\n");
+    const result = spawnSync(
+      process.execPath,
+      [cliPath, "init", "--directory", directory, "--github-app"],
+      { encoding: "utf8", cwd: directory, env: { PATH: process.env.PATH }, timeout: 30_000 },
+    );
+    assert.equal(result.status, 1, result.stderr);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, /^Init failed: /u);
+    assert.equal(readFileSync(keyPath, "utf8"), "existing key placeholder\n");
+    assert.deepEqual(readdirSync(directory), ["secrets"]);
+    assert.deepEqual(readdirSync(join(directory, "secrets")), ["github-app.pem"]);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("grom discover-repos --help prints its usage on stdout", () => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-discover-repos-cli-"));
+  try {
+    for (const argv of [["--help"], ["-h"], ["--repo", "octocat/hello-world", "--help"]]) {
+      const result = spawnSync(process.execPath, [cliPath, "discover-repos", ...argv], {
+        encoding: "utf8",
+        cwd: directory,
+        env: { PATH: process.env.PATH },
+      });
+      assert.equal(result.status, 0, `${argv.join(" ")}: ${result.stderr}`);
+      assert.match(result.stdout, /^Usage: grom discover-repos/u);
+      assert.equal(result.stderr, "");
+      assert.deepEqual(readdirSync(directory), []);
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("grom discover-repos rejects malformed arguments with its usage on stderr", () => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-discover-repos-cli-"));
+  try {
+    for (const argv of [["--unknown", "value"], ["--force"], ["--repo", "not-a-repository"]]) {
+      const result = spawnSync(process.execPath, [cliPath, "discover-repos", ...argv], {
+        encoding: "utf8",
+        cwd: directory,
+        env: { PATH: process.env.PATH },
+      });
+      assert.equal(result.status, 2, `${JSON.stringify(argv)}: ${result.stderr}`);
+      assert.equal(result.stdout, "", JSON.stringify(argv));
+      assert.match(result.stderr, /^Usage: grom discover-repos/u, JSON.stringify(argv));
+      assert.deepEqual(readdirSync(directory), [], JSON.stringify(argv));
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("grom discover-repos fails without App credentials and writes nothing", () => {
+  const directory = mkdtempSync(join(tmpdir(), "grom-discover-repos-cli-"));
+  try {
+    const result = spawnSync(
+      process.execPath,
+      [cliPath, "discover-repos", "--directory", directory],
+      { encoding: "utf8", cwd: directory, env: { PATH: process.env.PATH }, timeout: 30_000 },
+    );
+    assert.equal(result.status, 1, result.stderr);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, /^discover-repos failed: /u);
+    assert.deepEqual(readdirSync(directory), []);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

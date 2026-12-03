@@ -6,6 +6,12 @@ Usage:
   grom [options]
   grom serve
   grom init --directory <path> [--host-state-path <host-path>]
+  grom init --directory <path> --github-app [--host-state-path <host-path>]
+      [--org <slug>] [--name <app-name>] [--url <homepage-url>]
+      [--webhook-url <https-url>] [--bind-host 127.0.0.1|0.0.0.0] [--port <port>]
+      [--public-port <port>] [--timeout-ms <ms>]
+  grom discover-repos [--directory <path>] [--app-id <id>] [--private-key-path <path>]
+      [--installation-id <id>] [--repo <owner/name>] [--output <file>] [--force]
   grom validate
   grom explain-config
   grom doctor
@@ -133,6 +139,18 @@ if (isHelp) {
       process.exitCode = 1;
     }
   }
+} else if (firstArg === "init" && args.slice(1).some((value) => ["--help", "-h"].includes(value))) {
+  const { githubAppInitUsage } = await import("./github-app-manifest.js");
+  process.stdout.write(`${initUsage}${githubAppInitUsage}`);
+} else if (firstArg === "init" && args.includes("--github-app")) {
+  const githubAppInit = await import("./github-app-manifest.js");
+  const parsed = githubAppInit.parseGitHubAppInitArguments(args.slice(1));
+  if (parsed === null) {
+    process.stderr.write(githubAppInit.githubAppInitUsage);
+    process.exitCode = 2;
+  } else {
+    process.exitCode = await githubAppInit.runGitHubAppInit(parsed);
+  }
 } else if (firstArg === "init") {
   const parsed = parseInitArguments(args.slice(1));
   if (parsed === null) {
@@ -250,6 +268,17 @@ if (isHelp) {
     process.exitCode = 2;
   } else {
     process.exitCode = await reviewLocal.runReviewLocal(parsed);
+  }
+} else if (firstArg === "discover-repos") {
+  const discoverRepos = await import("./discover-repos.js");
+  const parsed = discoverRepos.parseDiscoverReposArguments(args.slice(1));
+  if (parsed === "help") {
+    process.stdout.write(discoverRepos.discoverReposUsage);
+  } else if (parsed === null) {
+    process.stderr.write(discoverRepos.discoverReposUsage);
+    process.exitCode = 2;
+  } else {
+    process.exitCode = await discoverRepos.runDiscoverRepos(parsed);
   }
 } else if (unsupportedMutationCommands.has(firstArg)) {
   process.stderr.write(`Unsupported mutating command: ${firstArg}\n`);
