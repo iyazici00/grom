@@ -5,7 +5,7 @@ const help = `GROM
 Usage:
   grom [options]
   grom serve
-  grom init --directory <path>
+  grom init --directory <path> [--host-state-path <host-path>]
   grom validate
   grom explain-config
   grom doctor
@@ -25,8 +25,34 @@ const isHelp = firstArg === undefined || (args.length === 1 && ["-h", "--help"].
 const isVersion = args.length === 1 && ["-v", "--version"].includes(firstArg ?? "");
 const unsupportedMutationCommands = new Set(["autofix", "code-change", "fix", "merge", "push"]);
 
-function parseInitArguments(values: readonly string[]): string | null {
-  return values.length === 2 && values[0] === "--directory" && values[1]?.length ? values[1] : null;
+const initUsage = "Usage: grom init --directory <path> [--host-state-path <host-path>]\n";
+const initFlags: ReadonlySet<string> = new Set(["--directory", "--host-state-path"]);
+
+function parseInitArguments(values: readonly string[]): {
+  readonly directory: string;
+  readonly options: { readonly hostStatePath?: string };
+} | null {
+  const parsed = new Map<string, string>();
+  for (let index = 0; index < values.length; index += 1) {
+    const token = values[index] ?? "";
+    const separator = token.indexOf("=");
+    const name = separator === -1 ? token : token.slice(0, separator);
+    if (!initFlags.has(name) || parsed.has(name)) return null;
+    let value: string | undefined;
+    if (separator === -1) {
+      index += 1;
+      value = values[index];
+      if (value?.startsWith("--")) return null;
+    } else {
+      value = token.slice(separator + 1);
+    }
+    if (!value) return null;
+    parsed.set(name, value);
+  }
+  const directory = parsed.get("--directory");
+  if (directory === undefined) return null;
+  const hostStatePath = parsed.get("--host-state-path");
+  return { directory, options: hostStatePath === undefined ? {} : { hostStatePath } };
 }
 
 function parseNamedArguments(
@@ -104,14 +130,15 @@ if (isHelp) {
     }
   }
 } else if (firstArg === "init") {
-  const directory = parseInitArguments(args.slice(1));
-  if (directory === null) {
-    process.stderr.write("Usage: grom init --directory <path>\n");
+  const parsed = parseInitArguments(args.slice(1));
+  if (parsed === null) {
+    process.stderr.write(initUsage);
     process.exitCode = 2;
   } else {
     try {
       const { initializeGrom } = await import("./init.js");
-      process.stdout.write(`${JSON.stringify(initializeGrom(directory))}\n`);
+      const result = initializeGrom(parsed.directory, parsed.options);
+      process.stdout.write(`${JSON.stringify(result)}\n`);
     } catch (error) {
       const message = error instanceof Error ? error.message : "unknown error";
       process.stderr.write(`Init failed: ${message}\n`);

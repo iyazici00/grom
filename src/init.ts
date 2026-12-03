@@ -94,9 +94,15 @@ GROM_GITHUB_APP_ID=
 GROM_GITHUB_APP_PRIVATE_KEY_PATH=/run/secrets/github-app.pem
 GROM_GITHUB_WEBHOOK_SECRET_PATH=/run/secrets/github-webhook-secret
 GROM_GITHUB_REPOSITORIES_PATH=/etc/grom/repositories.json
-# Set image digests (sha256:...) built from docker/codex.Dockerfile and/or docker/claude.Dockerfile
+# Codex provider image: copy the pinned ghcr.io/onecraft-ai/grom-codex@sha256:<digest> reference
+# from the GitHub Release notes and docker pull it first. Provider containers start with
+# --pull never, so the image must already be present locally.
 GROM_CODEX_IMAGE=
-# Optional: required only when engine.providers.claude.enabled is true
+# Optional: required only when engine.providers.claude.enabled is true. The Claude provider image
+# is never published; build it locally with GROM_CLAUDE_CONTEXT set (see compose.claude.yaml):
+#   docker compose -f compose.claude.yaml --profile claude build claude-image
+# then use the sha256:... ID printed by
+#   docker image inspect --format '{{.Id}}' grom-claude:${GROM_VERSION}
 # GROM_CLAUDE_IMAGE=
 # Needed only for credential: subscription (a pre-authenticated provider home)
 # GROM_CODEX_HOME=${hostStatePath}/codex-home
@@ -109,7 +115,10 @@ GROM_LOG_DIRECTORY=${hostStatePath}/logs
 GROM_LOG_MAX_FILE_MIB=32
 GROM_LOG_MAX_FILES=16
 GROM_LOG_MAX_TOTAL_MIB=512
-GROM_IMAGE=grom:${GROM_VERSION}
+# Coordinator image, required by compose.yaml: paste the pinned
+# ghcr.io/onecraft-ai/grom@sha256:<digest> reference from the GitHub Release notes, or the local
+# grom:local tag when the image is built from source.
+GROM_IMAGE=
 GROM_UID=
 GROM_GID=
 DOCKER_GID=999
@@ -131,7 +140,7 @@ const repositoryRegistryExample = `{
 
 const compose = `services:
   grom:
-    image: \${GROM_IMAGE:-grom:${GROM_VERSION}}
+    image: \${GROM_IMAGE:?set GROM_IMAGE to the digest-pinned ghcr.io/onecraft-ai/grom@sha256:... reference from the GitHub Release}
     restart: unless-stopped
     init: true
     user: "\${GROM_UID:?set GROM_UID}:\${GROM_GID:?set GROM_GID}"
@@ -159,6 +168,30 @@ const compose = `services:
         max-file: "5"
 `;
 
+// Kept out of compose.yaml because Compose interpolates every service of a file regardless of
+// profile, so operators without Claude would hit the required GROM_CLAUDE_CONTEXT error.
+const composeClaude = `# Local-build-only Claude provider image. grom-claude is never published as a prebuilt image
+# because it bundles the proprietary @anthropic-ai/claude-agent-sdk. Set GROM_CLAUDE_CONTEXT to
+# the absolute path of a local GROM checkout or to
+# https://github.com/onecraft-ai/grom.git#<40-char-sha>, then run:
+#   docker compose -f compose.claude.yaml --profile claude build claude-image
+services:
+  claude-image:
+    profiles: ["claude"]
+    image: grom-claude:${GROM_VERSION}
+    build:
+      context: \${GROM_CLAUDE_CONTEXT:?set GROM_CLAUDE_CONTEXT to your local GROM checkout path or https://github.com/onecraft-ai/grom.git#<40-char-sha>}
+      dockerfile: docker/claude.Dockerfile
+`;
+
+export interface InitOptions {
+  /**
+   * Absolute path under which `<directory>/data` is visible on the Docker host. Required when init
+   * runs inside a container, where `<directory>` is a bind mount whose host path is unknowable.
+   */
+  readonly hostStatePath?: string;
+}
+
 export interface InitResult {
   readonly directory: string;
   readonly created: readonly string[];
@@ -175,11 +208,60 @@ function writeNew(path: string, content: string, created: string[], preserved: s
   }
 }
 
-export function initializeGrom(directory: string): InitResult {
+const composeReservedCharacters: ReadonlySet<string> = new Set([
+  "$",
+  ":",
+  ",",
+  "'",
+  '"',
+  "\\",
+  "#",
+]);
+
+function isComposeUnsafe(character: string): boolean {
+  const codePoint = character.codePointAt(0) ?? 0;
+  return (
+    codePoint < 0x20 ||
+    codePoint === 0x7f ||
+    /\s/u.test(character) ||
+    composeReservedCharacters.has(character)
+  );
+}
+
+// The value lands unquoted in a Compose .env file, where `$` interpolates, quotes and backslashes
+// are syntax, and ` #` starts a comment; it is then used in the short `source:target` bind-mount
+// form, where `:` and `,` split fields. No escaping survives both, so such paths are refused.
+function normalizeHostStatePath(value: string, subject: string): string {
+  if (value.length === 0) throw new Error(`${subject} must not be empty`);
+  if ([...value].some(isComposeUnsafe)) {
+    throw new Error(
+      `${subject} must not contain whitespace, control characters, or any of $ : , ' " \\ # ` +
+        `because Compose would reinterpret them in .env and in the bind mount, got ${JSON.stringify(value)}`,
+    );
+  }
+  if (!value.startsWith("/")) {
+    throw new Error(`${subject} must be an absolute POSIX path starting with /`);
+  }
+  const normalized = value.replace(/\/{2,}/gu, "/").replace(/\/$/u, "");
+  if (normalized.length === 0) {
+    throw new Error(`${subject} must not be the filesystem root`);
+  }
+  return normalized;
+}
+
+export function initializeGrom(directory: string, options: InitOptions = {}): InitResult {
   const root = resolve(directory);
   const configDirectory = resolve(root, "config");
   const dataDirectory = resolve(root, "data");
   const secretsDirectory = resolve(root, "secrets");
+  // Validated before the first mkdir so a refused path leaves nothing behind.
+  const hostStatePath =
+    options.hostStatePath === undefined
+      ? normalizeHostStatePath(
+          dataDirectory,
+          "the <directory>/data state path derived from --directory",
+        )
+      : normalizeHostStatePath(options.hostStatePath, "--host-state-path");
   mkdirSync(configDirectory, { recursive: true, mode: 0o700 });
   mkdirSync(dataDirectory, { recursive: true, mode: 0o700 });
   mkdirSync(resolve(dataDirectory, "codex-home"), { recursive: true, mode: 0o700 });
@@ -196,8 +278,9 @@ export function initializeGrom(directory: string): InitResult {
     created,
     preserved,
   );
-  writeNew(resolve(root, ".env.example"), environmentExample(dataDirectory), created, preserved);
+  writeNew(resolve(root, ".env.example"), environmentExample(hostStatePath), created, preserved);
   writeNew(resolve(root, "compose.yaml"), compose, created, preserved);
+  writeNew(resolve(root, "compose.claude.yaml"), composeClaude, created, preserved);
   return Object.freeze({
     directory: root,
     created: Object.freeze(created),

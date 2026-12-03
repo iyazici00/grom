@@ -1,10 +1,20 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
+import { parse } from "yaml";
 import { parseGromConfig, resolveGromConfig } from "./grom-config.js";
 import { initializeGrom } from "./init.js";
+import { GROM_VERSION } from "./version.js";
 
 // `_PATH` variables point to files, while `HOME`/`DIRECTORY` point to host directories. Optional
 // subscription homes are commented out but must still name directories that init created.
@@ -71,6 +81,253 @@ test("init environment example leads with provider API keys and keeps homes opti
     assert.match(example, /^# GROM_CODEX_HOME=.+$/m);
     assert.match(example, /^# GROM_CLAUDE_HOME=.+$/m);
     assert.doesNotMatch(example, /^GROM_(?:CODEX|CLAUDE)_HOME=/m);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+const hostStateVariables =
+  /^(?:# )?(GROM_HOST_STATE_PATH|GROM_DATABASE_PATH|GROM_CODEX_HOME|GROM_CLAUDE_HOME|GROM_LOG_DIRECTORY)=(.*)$/gmu;
+
+function declaredHostStateValues(example: string): ReadonlyMap<string, string> {
+  return new Map(
+    [...example.matchAll(hostStateVariables)].map((match) => [match[1] ?? "", match[2] ?? ""]),
+  );
+}
+
+test("init derives every host state variable from an explicit host state path", () => {
+  const root = mkdtempSync(join(tmpdir(), "grom-init-"));
+  try {
+    initializeGrom(root, { hostStatePath: "/srv/grom/data" });
+    const example = readFileSync(resolve(root, ".env.example"), "utf8");
+    assert.deepEqual(Object.fromEntries(declaredHostStateValues(example)), {
+      GROM_HOST_STATE_PATH: "/srv/grom/data",
+      GROM_DATABASE_PATH: "/srv/grom/data/grom.sqlite",
+      GROM_CODEX_HOME: "/srv/grom/data/codex-home",
+      GROM_CLAUDE_HOME: "/srv/grom/data/claude-home",
+      GROM_LOG_DIRECTORY: "/srv/grom/data/logs",
+    });
+    assert.ok(!example.includes(root), "no line may mention the init directory");
+    const declaredDirectories = [...example.matchAll(stateDirectoryVariables)].map(
+      (match) => match[1] ?? "",
+    );
+    assert.ok(declaredDirectories.length >= 2);
+    for (const path of declaredDirectories) {
+      assert.ok(path.startsWith("/srv/grom/data/"), path);
+      const local = resolve(root, "data", path.slice("/srv/grom/data/".length));
+      assert.ok(statSync(local).isDirectory(), local);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("init normalizes trailing and repeated slashes of the host state path", () => {
+  const root = mkdtempSync(join(tmpdir(), "grom-init-"));
+  try {
+    initializeGrom(root, { hostStatePath: "/srv//grom/data///" });
+    const example = readFileSync(resolve(root, ".env.example"), "utf8");
+    const values = declaredHostStateValues(example);
+    assert.equal(values.get("GROM_HOST_STATE_PATH"), "/srv/grom/data");
+    assert.equal(values.get("GROM_DATABASE_PATH"), "/srv/grom/data/grom.sqlite");
+    assert.doesNotMatch(example, /\/\//u);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+const composeUnsafe =
+  /must not contain whitespace, control characters, or any of \$ : , ' " \\ # /u;
+
+// Each fragment would be reinterpreted by Compose: in the unquoted .env value or in the short
+// `source:target` bind-mount syntax.
+const composeUnsafeFragments: readonly string[] = [
+  "$HOME",
+  `\${HOME}`,
+  "$$",
+  "a:b",
+  "a,ro",
+  "a b",
+  "a\tb",
+  "a\u00a0b",
+  "a'b",
+  'a"b',
+  "a\\b",
+  "a#b",
+  " #comment",
+  "a\0b",
+  "a\rb",
+  "a\nb",
+  "a\u001bb",
+  "a\u007fb",
+];
+
+test("init rejects an unusable host state path before creating anything", () => {
+  const rejected: Array<readonly [string, RegExp]> = [
+    ["", /^Error: --host-state-path must not be empty$/u],
+    ["srv/grom/data", /--host-state-path must be an absolute POSIX path/u],
+    ["./data", /--host-state-path must be an absolute POSIX path/u],
+    ["-/srv/grom/data", /--host-state-path must be an absolute POSIX path/u],
+    ["/", /--host-state-path must not be the filesystem root/u],
+    ["///", /--host-state-path must not be the filesystem root/u],
+    [" /srv/grom/data", composeUnsafe],
+    ["/srv/grom/data ", composeUnsafe],
+    ["'/srv/grom/data'", composeUnsafe],
+    ["C:\\grom\\data", composeUnsafe],
+  ];
+  for (const fragment of composeUnsafeFragments) {
+    rejected.push([`/srv/${fragment}/data`, composeUnsafe]);
+  }
+  for (const [hostStatePath, message] of rejected) {
+    const root = mkdtempSync(join(tmpdir(), "grom-init-"));
+    try {
+      assert.throws(
+        () => initializeGrom(root, { hostStatePath }),
+        (error: unknown) => {
+          assert.ok(error instanceof Error);
+          assert.match(String(error), message, JSON.stringify(hostStatePath));
+          assert.ok(error.message.startsWith("--host-state-path "), error.message);
+          return true;
+        },
+      );
+      assert.deepEqual(readdirSync(root), [], JSON.stringify(hostStatePath));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test("init rejects a Compose-unsafe default state path before creating the directory", () => {
+  const parent = mkdtempSync(join(tmpdir(), "grom-init-"));
+  try {
+    for (const fragment of composeUnsafeFragments) {
+      // NUL cannot appear in any real path; the explicit --host-state-path case covers it.
+      if (fragment.includes("\0")) continue;
+      const directory = join(parent, fragment, "instance");
+      assert.throws(
+        () => initializeGrom(directory),
+        (error: unknown) => {
+          assert.ok(error instanceof Error);
+          assert.match(error.message, composeUnsafe, JSON.stringify(fragment));
+          assert.ok(
+            error.message.startsWith("the <directory>/data state path derived from --directory "),
+            error.message,
+          );
+          return true;
+        },
+      );
+      assert.equal(existsSync(directory), false, JSON.stringify(fragment));
+      assert.deepEqual(readdirSync(parent), [], JSON.stringify(fragment));
+    }
+  } finally {
+    rmSync(parent, { recursive: true, force: true });
+  }
+});
+
+test("init accepts an explicit host state path from a Compose-unsafe init directory", () => {
+  const parent = mkdtempSync(join(tmpdir(), "grom-init-"));
+  try {
+    // Inside a container the init directory is only a mount point; its own name never reaches
+    // .env, so only the explicit host path has to be Compose-safe.
+    const directory = join(parent, "my instance");
+    initializeGrom(directory, { hostStatePath: "/srv/grom/data" });
+    const example = readFileSync(resolve(directory, ".env.example"), "utf8");
+    assert.equal(declaredHostStateValues(example).get("GROM_HOST_STATE_PATH"), "/srv/grom/data");
+    assert.ok(!example.includes(parent), "no line may mention the init directory");
+  } finally {
+    rmSync(parent, { recursive: true, force: true });
+  }
+});
+
+test("init writes only Compose-safe state values that Compose reads back unchanged", () => {
+  const root = mkdtempSync(join(tmpdir(), "grom-init-"));
+  try {
+    initializeGrom(root, { hostStatePath: "/srv/grom-1/data_2/v1.0/@state+x=y" });
+    const example = readFileSync(resolve(root, ".env.example"), "utf8");
+    const values = declaredHostStateValues(example);
+    assert.equal(values.get("GROM_HOST_STATE_PATH"), "/srv/grom-1/data_2/v1.0/@state+x=y");
+    for (const value of values.values()) {
+      assert.doesNotMatch(value, /[\s$:,'"\\#]/u, value);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("init writes a local-build-only Claude Compose file next to a GHCR coordinator Compose", () => {
+  const root = mkdtempSync(join(tmpdir(), "grom-init-"));
+  try {
+    const result = initializeGrom(root);
+    assert.ok(result.created.includes(resolve(root, "compose.claude.yaml")));
+    const claudeText = readFileSync(resolve(root, "compose.claude.yaml"), "utf8");
+    const claude = parse(claudeText) as { services: Record<string, Record<string, unknown>> };
+    assert.deepEqual(Object.keys(claude), ["services"]);
+    assert.deepEqual(Object.keys(claude.services), ["claude-image"]);
+    const service = claude.services["claude-image"] as {
+      profiles: unknown;
+      image: unknown;
+      build: { context: string; dockerfile: unknown };
+    };
+    assert.deepEqual(service.profiles, ["claude"]);
+    assert.equal(service.image, `grom-claude:${GROM_VERSION}`);
+    assert.equal(service.build.dockerfile, "docker/claude.Dockerfile");
+    assert.equal(
+      service.build.context,
+      "${GROM_CLAUDE_CONTEXT:?set GROM_CLAUDE_CONTEXT to your local GROM checkout path or " +
+        "https://github.com/onecraft-ai/grom.git#<40-char-sha>}",
+    );
+    assert.deepEqual(Object.keys(service.build).sort(), ["context", "dockerfile"]);
+
+    const composeText = readFileSync(resolve(root, "compose.yaml"), "utf8");
+    const compose = parse(composeText) as { services: Record<string, Record<string, unknown>> };
+    assert.deepEqual(Object.keys(compose.services), ["grom"]);
+    const grom = compose.services.grom as Record<string, unknown>;
+    // No tag fallback: Compose must refuse to start until the operator pins the coordinator.
+    assert.equal(
+      grom.image,
+      "${GROM_IMAGE:?set GROM_IMAGE to the digest-pinned ghcr.io/onecraft-ai/grom@sha256:... " +
+        "reference from the GitHub Release}",
+    );
+    assert.doesNotMatch(composeText, /GROM_IMAGE:-|ghcr\.io\/onecraft-ai\/grom:/u);
+    assert.equal(grom.build, undefined);
+    assert.doesNotMatch(composeText, /build:|claude/iu);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("init preserves an operator-edited Claude Compose file byte for byte", () => {
+  const root = mkdtempSync(join(tmpdir(), "grom-init-"));
+  try {
+    initializeGrom(root);
+    const path = resolve(root, "compose.claude.yaml");
+    const edited = "services:\n  claude-image:\n    image: grom-claude:operator\n";
+    writeFileSync(path, edited);
+    const second = initializeGrom(root);
+    assert.ok(second.preserved.includes(path));
+    assert.ok(!second.created.includes(path));
+    assert.equal(readFileSync(path, "utf8"), edited);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("init environment example leaves the coordinator and Codex images for the operator to pin", () => {
+  const root = mkdtempSync(join(tmpdir(), "grom-init-"));
+  try {
+    initializeGrom(root);
+    const example = readFileSync(resolve(root, ".env.example"), "utf8");
+    assert.match(example, /^GROM_IMAGE=$/mu);
+    assert.equal(example.match(/^#? ?GROM_IMAGE=/gmu)?.length, 1);
+    assert.match(example, /ghcr\.io\/onecraft-ai\/grom@sha256:<digest>/u);
+    assert.match(example, /grom:local/u);
+    // A version tag is mutable and may not exist for an unreleased build.
+    assert.doesNotMatch(example, /ghcr\.io\/onecraft-ai\/grom(?:-codex)?:/u);
+    assert.match(example, /^GROM_CODEX_IMAGE=$/mu);
+    assert.match(example, /^# GROM_CLAUDE_IMAGE=$/mu);
+    assert.match(example, /ghcr\.io\/onecraft-ai\/grom-codex@sha256:<digest>/u);
+    assert.match(example, /docker compose -f compose\.claude\.yaml --profile claude build/u);
+    assert.doesNotMatch(example, /ghcr\.io\/onecraft-ai\/grom-claude/u);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

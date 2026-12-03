@@ -13,9 +13,23 @@ Use a dedicated host root (for example `/srv/grom`):
 ## Setup & Verification
 
 1. Copy this directory to `/srv/grom`, create `config`, `secrets`, `state/backups`, and `state/logs` (plus `state/codex-home` / `state/claude-home` only for providers using `credential: subscription`).
-2. Copy `.env.example` to `.env`, set `GROM_UID=$(id -u)`, `GROM_GID=$(id -g)`, `DOCKER_GID` (group ID of `/var/run/docker.sock`), `GROM_GITHUB_APP_ID`, pinned `GROM_IMAGE`, `GROM_CODEX_IMAGE`, and `GROM_CLAUDE_IMAGE`. `grom.example.yaml` enables both providers with `credential: api_key`, so also set `OPENAI_API_KEY` and `ANTHROPIC_API_KEY`. To use a subscription home instead, switch that provider to `credential: subscription` and set `GROM_CODEX_HOME` / `GROM_CLAUDE_HOME`; for an Anthropic-compatible gateway, switch Claude to `credential: gateway` and set `ANTHROPIC_BASE_URL` plus `ANTHROPIC_AUTH_TOKEN`. Disable an unused provider in `config/grom.yaml`.
-3. Copy `grom.example.yaml` to `config/grom.yaml` and `repositories.example.json` to `config/repositories.json` (replace the `REPLACE` placeholders with your real numeric `installationId` and `repositoryId`); place the GitHub App private key and webhook secret at the paths declared in `.env`.
-4. Validate and start:
+2. Pull the pinned release images. Starting with `v0.17.0`, the GitHub Release notes of each version list the digest of each published image (for `0.16.0` or an unreleased checkout, [build the images from source](../../docs/self-hosting.md#building-from-source-or-pre-release-checkout) instead); pull both explicitly, because the coordinator starts provider containers with `--pull never` and only uses images that are already present locally:
+
+   ```sh
+   docker pull ghcr.io/onecraft-ai/grom@sha256:<digest>
+   docker pull ghcr.io/onecraft-ai/grom-codex@sha256:<digest>
+   ```
+
+3. Copy `.env.example` to `.env`, set `GROM_UID=$(id -u)`, `GROM_GID=$(id -g)`, `DOCKER_GID` (group ID of `/var/run/docker.sock`), `GROM_GITHUB_APP_ID`, `GROM_IMAGE=ghcr.io/onecraft-ai/grom@sha256:<digest>`, and `GROM_CODEX_IMAGE=ghcr.io/onecraft-ai/grom-codex@sha256:<digest>` (provider images must be pinned by digest; tags are rejected). `grom.example.yaml` enables both providers with `credential: api_key`, so also set `OPENAI_API_KEY` and `ANTHROPIC_API_KEY`. To use a subscription home instead, switch that provider to `credential: subscription` and set `GROM_CODEX_HOME` / `GROM_CLAUDE_HOME`; for an Anthropic-compatible gateway, switch Claude to `credential: gateway` and set `ANTHROPIC_BASE_URL` plus `ANTHROPIC_AUTH_TOKEN`. Disable an unused provider in `config/grom.yaml`.
+4. Optional, Claude provider only: build the `grom-claude` image locally. It is never published as a prebuilt image because it installs the proprietary `@anthropic-ai/claude-agent-sdk` (see `NOTICE`). Point `GROM_CLAUDE_CONTEXT` at an absolute path to a local GROM checkout or at the pinned source commit named in the Release notes, then put the printed `sha256:...` image ID into `GROM_CLAUDE_IMAGE`:
+
+   ```sh
+   GROM_CLAUDE_CONTEXT=https://github.com/onecraft-ai/grom.git#<40-char-sha> \
+     docker compose -f compose.claude.yaml --profile claude build claude-image
+   docker image inspect --format '{{.Id}}' grom-claude:0.16.0
+   ```
+5. Copy `grom.example.yaml` to `config/grom.yaml` and `repositories.example.json` to `config/repositories.json` (replace the `REPLACE` placeholders with your real numeric `installationId` and `repositoryId`). The example enables both providers: without a locally built Claude image, set `engine.providers.claude.enabled: false` in `config/grom.yaml`. Place the GitHub App private key and webhook secret at the paths declared in `.env`.
+6. Validate and start:
 
 ```sh
 docker compose run --rm --no-deps coordinator validate
